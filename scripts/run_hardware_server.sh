@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exportacao dos angulos e degraus 0 a 2 no servidor, com nohup.
+# Exportacao dos angulos e degraus 0 a 3 no servidor, com nohup.
 #
 # Roda na CPU e com prioridade baixa (nice 19), para nao atrapalhar um treino
 # que esteja usando a GPU. Le os resultados do run_quantum.py ja concluidos
@@ -34,6 +34,7 @@
 #   DATASET        pasta dos dados                   (padrao: Bernini/_dataset)
 #   CLASSICAL_CODE repositorio classico              (padrao: Bernini/Classical/classicalCodeRats)
 #   STEP           export | rung0 | rung0b | rung1 | rung2 | all  (padrao: all)
+#                  rung3 gasta QPU: precisa de EXTRA_ARGS="--confirm-qpu" (e "--pilot" no piloto)
 #   BACKEND        degrau 2: fake_<nome> (sem conta) ou ibm_<nome> (conta salva)
 #                  (padrao: nenhum; sem ele o 'all' pula o degrau 2)
 #   DEVICE         cpu | cuda | auto                 (padrao: cpu)

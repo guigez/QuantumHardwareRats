@@ -1,5 +1,5 @@
 """
-ORQUESTRADOR DO EXPERIMENTO EM HARDWARE (por enquanto: exportacao, degraus 0 a 2)
+ORQUESTRADOR DO EXPERIMENTO EM HARDWARE (por enquanto: exportacao, degraus 0 a 3)
 =================================================================================
 
 Le os resultados de uma execucao do run_quantum.py ja concluida e nao treina
@@ -17,6 +17,10 @@ Etapas (em ordem; `all` roda todas, e o degrau 2 so se houver backend):
   rung2    Aer com o modelo de ruido do backend (--backend; fake_<nome> roda sem
            conta). O ruido e o target sao congelados em <out_dir>/<task>/_backend/
            na primeira vez, e o circuito transpilado em cada dobra (QPY).
+  rung3    QPU real, com o mesmo QPY do degrau 2 (rode-o antes com o mesmo
+           --backend). Fora do `all`: gasta tempo de QPU. Sem --confirm-qpu so
+           mostra o plano; --pilot roda so ~100 circuitos de uma dobra para medir
+           o custo. Com fake_<nome> roda local, sem custo (ensaio).
 
 Uso:
 
@@ -71,8 +75,8 @@ def fold_dirs(task_dir: Path, family: str, only: list[int] | None):
 
 def main() -> int:
     silence_known_warnings()
-    ap = argparse.ArgumentParser(description="H1 em hardware: exportacao e degraus 0 a 2.")
-    ap.add_argument("step", choices=["export", "rung0", "rung0b", "rung1", "rung2", "all"])
+    ap = argparse.ArgumentParser(description="H1 em hardware: exportacao e degraus 0 a 3.")
+    ap.add_argument("step", choices=["export", "rung0", "rung0b", "rung1", "rung2", "rung3", "all"])
     ap.add_argument("--results_dir", required=True,
                     help="pasta da execucao do run_quantum.py (a que contem <task>/); so lida")
     ap.add_argument("--out_dir", default=None,
@@ -90,6 +94,10 @@ def main() -> int:
     ap.add_argument("--threads", type=int,
                     default=int(os.environ.get("OMP_NUM_THREADS") or 4),
                     help="threads do Aer no degrau 2 (padrao: OMP_NUM_THREADS ou 4)")
+    ap.add_argument("--pilot", action="store_true",
+                    help="degrau 3: so o piloto (rung3.pilot_n circuitos da primeira dobra)")
+    ap.add_argument("--confirm-qpu", action="store_true",
+                    help="degrau 3: envia de fato os jobs a QPU (sem isto, so mostra o plano)")
     args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text())
@@ -114,6 +122,31 @@ def main() -> int:
               else [args.step])
     r1, r2 = cfg.get("rung1", {}), cfg.get("rung2", {})
     backend = args.backend or r2.get("backend")
+    if "rung3" in etapas and not backend:
+        print("[ERRO] o degrau 3 precisa de --backend", file=sys.stderr)
+        return 1
+    r3 = cfg.get("rung3", {})
+    qpu_real = bool(backend) and not backend.startswith("fake_")
+    if "rung3" in etapas:
+        if args.pilot:
+            folds = folds[:1]
+        n_max = int(r3.get("pilot_n", 100)) if args.pilot else None
+        niveis = [0] if args.pilot else [int(v) for v in r3.get("resilience_levels", [0, 1])]
+        nome3 = "rung3_piloto" if args.pilot else "rung3"
+        conj3 = r3.get("set", "test_sub")
+        novos = 0
+        print(f"degrau 3 {'(piloto) ' if args.pilot else ''}em {backend}, "
+              f"{int(r3.get('shots', 1024))} shots, resiliencia {niveis}:")
+        for i, _, fam in folds:
+            o = out_root / task / fam.parent.name / family
+            for item in hw.rung3_plan(o, backend, niveis, conj3, n_max, nome3):
+                print(f"  fold_{i:02d} {item['chave']}: {item['n_circuitos']} circuitos, {item['estado']}")
+                novos += item["n_circuitos"] if item["estado"] == "novo" else 0
+        print(f"  circuitos a enviar: {novos}")
+        if qpu_real and not args.confirm_qpu:
+            print("Nada enviado. Para gastar tempo de QPU, repita com --confirm-qpu.")
+            return 0
+        rt_backend, rt_service = hw.runtime_backend(backend)
     if "rung2" in etapas and not backend:
         if args.step == "rung2":
             print("[ERRO] o degrau 2 precisa de --backend (ou rung2.backend na configuracao)",
@@ -127,6 +160,7 @@ def main() -> int:
     device = resolve_device(args.device) if "export" in etapas else None
 
     falhas = []
+    custo = []
     for i, fold_csv, fam in folds:
         out = out_root / task / fam.parent.name / family
         print(f"\n=== {task} fold_{i:02d}  {fam}  ->  {out}")
@@ -196,7 +230,27 @@ def main() -> int:
                     print(f"  degrau 2 {conj:<8}: f1_macro = {e['f1_macro']:.4f}{rep_} "
                           f"(exato {v['rung0']['f1_macro']:.4f}), "
                           f"{e['trocas_vs_rung0']} trocas, encolhimento {e['encolhimento']:.3f}")
+        if "rung3" in etapas:
+            r = hw.run_rung3(out, class_names, rt_backend, rt_service, backend, niveis,
+                             shots=int(r3.get("shots", 1024)), conjunto=conj3,
+                             n_max=n_max, nome=nome3)
+            f0 = r["rung0"]["f1_macro"]
+            for nivel, e in sorted(r["execucoes"].items()):
+                rep_ = (f", reponderado = {e['f1_macro_reponderado']:.4f}"
+                        if "f1_macro_reponderado" in e else "")
+                seg = ("?" if e["qpu_segundos"] is None else f"{e['qpu_segundos']:.1f}")
+                print(f"  degrau 3 {nivel} {conj3}: f1_macro = {e['f1_macro']:.4f}{rep_} "
+                      f"(exato {f0:.4f}), {e['trocas_vs_rung0']} trocas, "
+                      f"encolhimento {e['encolhimento']:.3f}, {seg} s de QPU, job {e['job_id']}")
+                if args.pilot and e["qpu_segundos_por_circuito"]:
+                    custo.append(e["qpu_segundos_por_circuito"])
 
+    if custo:
+        por_circ = sum(custo) / len(custo)
+        total = 2 * int(cfg["subset_sizes"]["test_sub"]) * 4
+        print(f"\ncusto medido: {por_circ:.3f} s de QPU por circuito; o degrau 3 completo "
+              f"(2 niveis x {cfg['subset_sizes']['test_sub']} quadros x 4 dobras = {total} circuitos) "
+              f"custaria ~{por_circ * total / 60:.1f} min")
     if falhas:
         print("\n[FALHAS] " + ", ".join(falhas), file=sys.stderr)
         return 1

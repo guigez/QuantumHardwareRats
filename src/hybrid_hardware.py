@@ -1,5 +1,5 @@
 """
-H1 FORA DO SIMULADOR IDEAL: EXPORTACAO DOS ANGULOS E DEGRAUS 0 A 2
+H1 FORA DO SIMULADOR IDEAL: EXPORTACAO DOS ANGULOS E DEGRAUS 0 A 3
 ===================================================================
 
 Desenho completo em docs/desenho_hardware.md. Aqui ficam as pecas que nao
@@ -19,6 +19,8 @@ precisam de QPU:
              256, 1024 e 4096 medidas, 5 vezes. Da o piso de ruido.
   degrau 2   O circuito transpilado uma vez para o backend (congelado em QPY)
              roda no Aer com o modelo de ruido dele (congelado em disco).
+  degrau 3   O mesmo QPY na QPU (EstimatorV2 do Runtime), resiliencia 0 e 1,
+             um job por nivel, sem sessao; job_id gravado antes de esperar.
 
 A pasta do treino (`family_dir`, ex.: main_results/binary/fold_00/h1_vqc) so
 e lida. Tudo e gravado em `out_dir`, que o run_hardware.py monta espelhando a
@@ -33,6 +35,7 @@ estrutura do treino (ex.: main_results_hardware/binary/fold_00/h1_vqc):
   predictions_rung0_*   predicoes do degrau 0 no formato do classico
   rung1_*               degrau 1 (ver run_rung1)
   transpiled_<backend>.qpy, rung2_<backend>_*   degrau 2 (ver run_rung2)
+  rung3_<backend>_*, rung3_piloto_<backend>_*   degrau 3 (ver run_rung3)
 """
 
 from __future__ import annotations
@@ -817,4 +820,164 @@ def run_rung2(out_dir, class_names: list[str], backend_dir, backend_name: str,
         resumo["por_conjunto"][conj] = {
             "rung0": _linha_metricas(a, pred0, pred0, z0, z0, k, w_rep), "execucoes": execs}
     (out / f"rung2_{tag}_summary.json").write_text(json.dumps(resumo, indent=2))
+    return resumo
+
+
+# ==========================================================================
+# Degrau 3: QPU real (EstimatorV2 do Runtime), em jobs avulsos
+# ==========================================================================
+def runtime_backend(name: str):
+    """(backend, service). `fake_<nome>` roda no modo local do Runtime (Aer, sem
+    custo, service None); os outros usam a conta salva e gastam tempo de QPU."""
+    if name.startswith("fake_"):
+        return get_backend(name), None
+    from qiskit_ibm_runtime import QiskitRuntimeService
+    service = QiskitRuntimeService()
+    return service.backend(name), service
+
+
+def _jobs_path(out: Path, tag: str) -> Path:
+    return out / f"rung3_{tag}_jobs.json"
+
+
+def _load_jobs(out: Path, tag: str) -> dict:
+    p = _jobs_path(out, tag)
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def _save_jobs(out: Path, tag: str, jobs: dict) -> None:
+    p = _jobs_path(out, tag)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(jobs, indent=2))
+    tmp.replace(p)
+
+
+def rung3_plan(out_dir, tag: str, resilience_levels=(0, 1), conjunto: str = "test_sub",
+               n_max: int | None = None, nome: str = "rung3") -> list[dict]:
+    """O que o degrau 3 faria nesta dobra: um job por nivel de resiliencia,
+    marcando os que ja tem resultado ou job enviado (nao custam de novo)."""
+    out = Path(out_dir)
+    n = len(load_angles(out, conjunto)["y"])
+    n = n if n_max is None else min(n, n_max)
+    jobs = _load_jobs(out, tag)
+    plano = []
+    for r in resilience_levels:
+        chave = f"{nome}_{tag}_r{r}_{conjunto}"
+        if (out / f"{chave}_z.npz").exists():
+            estado = "pronto"
+        elif chave in jobs:
+            estado = "enviado"
+        else:
+            estado = "novo"
+        plano.append({"chave": chave, "resilience_level": r, "n_circuitos": n, "estado": estado})
+    return plano
+
+
+def run_rung3(out_dir, class_names: list[str], backend, service, tag: str,
+              resilience_levels=(0, 1), shots: int = 1024, conjunto: str = "test_sub",
+              n_max: int | None = None, nome: str = "rung3", log=print) -> dict:
+    """Degrau 3: o circuito transpilado do degrau 2 (mesmo QPY) na QPU, sem ajuste.
+
+    Um job por nivel de resiliencia, cada um com todos os quadros do conjunto
+    (um circuito parametrizado, um conjunto de parametros por quadro). Sem
+    sessao: roda no Open Plan.
+
+    Os jobs custam tempo de QPU, entao nada e enviado duas vezes:
+      - o job_id e gravado em rung3_<tag>_jobs.json ANTES de esperar o resultado;
+      - se o programa cair, a proxima execucao busca o resultado pelo job_id;
+      - com o resultado gravado (<chave>_z.npz), o job nao e nem consultado.
+
+    `nome` = "rung3_piloto" e `n_max` = 100 fazem o piloto: so mede o custo.
+    """
+    from datetime import datetime, timezone
+
+    from qiskit_ibm_runtime import EstimatorV2
+
+    out = Path(out_dir)
+    head = Head.load(out / "head.npz")
+    caminho = out / f"transpiled_{tag}.qpy"
+    if not caminho.exists():
+        raise FileNotFoundError(f"{caminho} nao existe: rode o degrau 2 com --backend {tag} antes "
+                                "(o degrau 3 usa o mesmo circuito transpilado)")
+    t, tinfo = transpiled_circuit(out, head, None, tag)
+    teste = load_angles(out, "test")
+    a = load_angles(out, conjunto)
+    if n_max is not None and n_max < len(a["y"]):
+        a = {k: v[:n_max] for k, v in a.items()}
+    ref = (teste["y"], teste["subject"]) if conjunto == "test_sub" else None
+    _, x, w, obs = qiskit_circuit(head)
+    obs = [o.apply_layout(t.layout) for o in obs]
+    vals = parameter_values(t, x, w, head, a["theta"])
+    z0 = expvals_pennylane(head, a["theta"])
+    pred0 = head.probabilities(z0).argmax(1)
+    w_rep = reweighting(a["y"], a["subject"], *ref) if ref is not None and n_max is None else None
+
+    resumo_path = out / f"{nome}_{tag}_summary.json"
+    resumo = json.loads(resumo_path.read_text()) if resumo_path.exists() else {}
+    resumo.update({"backend": tag, "transpilacao": tinfo, "conjunto": conjunto,
+                   "n": int(len(pred0)), "shots": shots})
+    resumo.setdefault("execucoes", {})
+    for r in resilience_levels:
+        chave = f"{nome}_{tag}_r{r}_{conjunto}"
+        z_path = out / f"{chave}_z.npz"
+        jobs = _load_jobs(out, tag)
+        if z_path.exists():
+            log(f"    {chave}: ja tem resultado, nada enviado")
+            continue
+        if chave in jobs and service is not None and not jobs[chave].get("erro"):
+            log(f"    {chave}: buscando o job {jobs[chave]['job_id']} ja enviado")
+            job = service.job(jobs[chave]["job_id"])
+        else:
+            est = EstimatorV2(mode=backend,
+                              options={"default_shots": int(shots), "resilience_level": int(r)})
+            job = est.run([(t, list(obs), vals[:, None, :])])
+            jobs[chave] = {"job_id": job.job_id(), "resilience_level": int(r), "shots": int(shots),
+                           "n_circuitos": int(len(vals)), "conjunto": conjunto,
+                           "enviado_em": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            _save_jobs(out, tag, jobs)
+            log(f"    {chave}: job {job.job_id()} enviado ({len(vals)} circuitos); esperando a fila")
+        try:
+            res = job.result()[0].data
+        except Exception as e:
+            # Job com erro (ex.: qubit do layout fora do ar): fica marcado, e a
+            # proxima execucao envia de novo em vez de buscar o mesmo job.
+            jobs[chave]["erro"] = repr(e)[:500]
+            _save_jobs(out, tag, jobs)
+            raise
+        z = np.asarray(res.evs, dtype=float)
+        stds = np.asarray(res.stds, dtype=float)
+        uso = None
+        try:
+            uso = float(job.usage())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            metricas = job.metrics()
+        except Exception as e:  # noqa: BLE001
+            metricas = {"erro": repr(e)}
+        np.savez_compressed(z_path, z=z, stds=stds, filename=a["filename"],
+                            job_id=jobs[chave]["job_id"])
+        try:
+            props = backend.properties()
+            if props is not None:
+                (out / f"{chave}_backend_properties.json").write_text(
+                    json.dumps(props.to_dict(), indent=1, default=str))
+        except Exception:  # noqa: BLE001
+            pass
+        p = head.probabilities(z)
+        save_predictions(out, chave, a, z, p, class_names,
+                         reference=ref if w_rep is not None else None)
+        linha = _linha_metricas(a, p.argmax(1), pred0, z, z0, len(class_names), w_rep)
+        linha.update({"job_id": jobs[chave]["job_id"], "resilience_level": int(r),
+                      "encolhimento": float((z * z0).sum() / (z0 * z0).sum()),
+                      "qpu_segundos": uso,
+                      "qpu_segundos_por_circuito": None if uso is None else uso / len(z),
+                      "metricas_job": metricas})
+        resumo["execucoes"][f"r{r}"] = linha
+        jobs[chave]["concluido"] = True
+        jobs[chave]["qpu_segundos"] = uso
+        _save_jobs(out, tag, jobs)
+        resumo_path.write_text(json.dumps(resumo, indent=2, default=str))
+    resumo["rung0"] = _linha_metricas(a, pred0, pred0, z0, z0, len(class_names), w_rep)
+    resumo_path.write_text(json.dumps(resumo, indent=2, default=str))
     return resumo

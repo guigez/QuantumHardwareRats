@@ -1,7 +1,7 @@
 # Desenho: o H1 em hardware quântico real
 
-Exportação e degraus 0 a 2 implementados (seção Código); degraus 3 e 4 a
-fazer. O treino do grid continua como está (simulador ideal). Este experimento começa depois dele, sobre o H1 vencedor
+Exportação e degraus 0 a 3 implementados (seção Código); degrau 4 a fazer,
+dependendo do plano de acesso à IBM. O treino do grid continua como está (simulador ideal). Este experimento começa depois dele, sobre o H1 vencedor
 de cada dobra do cenário binário.
 
 ## Perguntas
@@ -200,6 +200,32 @@ parâmetros por imagem). Duas configurações:
 
 Registre o `job_id`, o horário e as propriedades do backend no momento do job.
 
+Implementação, pensada para o Open Plan (sem sessão, ~10 min de QPU por mês):
+
+- **Mesmo circuito do degrau 2.** O degrau 3 lê o `transpiled_<backend>.qpy`
+  do degrau 2. Por isso o degrau 2 precisa rodar antes com o mesmo
+  `--backend` real, de preferência perto do dia do degrau 3: o layout é
+  escolhido com a calibração do retrato. Se a IBM tirar do ar um qubit do
+  layout, o job falha; aí apague o retrato e os QPY desse backend e refaça o
+  degrau 2.
+- **Um job por nível de resiliência**, com os 400 quadros do `test_sub` como
+  400 conjuntos de parâmetros do mesmo circuito, em modo job (sem sessão).
+- **Nunca paga duas vezes.** O `job_id` é gravado em
+  `rung3_<backend>_jobs.json` antes de esperar a fila. Se o programa cair, a
+  próxima execução busca o resultado pelo `job_id`. Com o resultado gravado,
+  o job nem é consultado. Um job que terminou com erro fica marcado e é
+  reenviado.
+- **Só gasta com confirmação.** Sem `--confirm-qpu`, o comando só mostra o
+  plano (quais jobs, quantos circuitos, o que já está pronto) e não conecta na
+  IBM.
+- **Piloto.** `--pilot` roda 100 quadros do `test_sub` da primeira dobra, com
+  resiliência 0, e extrapola o tempo de QPU cobrado para o degrau 3 completo
+  (2 níveis × 400 quadros × 4 dobras = 3.200 circuitos).
+- **Ensaio sem custo.** Com `--backend fake_<nome>`, o mesmo código roda no
+  modo local do Runtime (Aer), sem conta e sem confirmação.
+- Por execução ficam o F1, as trocas contra o degrau 0, o encolhimento dos
+  ⟨Z⟩, os segundos de QPU, as métricas do job e as propriedades do backend.
+
 ### Degrau 4: fine-tuning no hardware
 
 Tudo dentro de uma *session* do Runtime, para que o ajuste e a avaliação vejam
@@ -307,12 +333,12 @@ Os degraus 0 a 2 e o 4d rodam localmente e não custam tempo de QPU.
 
 | arquivo | papel | situação |
 |---|---|---|
-| `src/hybrid_hardware.py` | exportação dos ângulos, degraus 0 a 2, circuito em Qiskit | pronto |
-| `run_hardware.py` | orquestrador: `export`, `rung0`, `rung0b`, `rung1`, `rung2`, `all` | pronto |
+| `src/hybrid_hardware.py` | exportação dos ângulos, degraus 0 a 3, circuito em Qiskit | pronto |
+| `run_hardware.py` | orquestrador: `export`, `rung0`, `rung0b`, `rung1`, `rung2`, `rung3`, `all` | pronto |
 | `scripts/run_hardware_server.sh` | o mesmo no servidor, com nohup, CPU e nice 19 | pronto |
 | `configs/hardware_binary.json` | tamanhos e semente dos subconjuntos, tolerâncias | pronto |
-| `tests/test_hardware.py` | tradução Qiskit × PennyLane, exportação contra o grid, degraus 1 e 2 com backend falso, sem QPU | pronto |
-| degraus 3 e 4 | QPU, SPSA retomável | a fazer |
+| `tests/test_hardware.py` | tradução Qiskit × PennyLane, exportação contra o grid, degraus 1 a 3 com backend falso, retomada pelo `job_id`, sem QPU | pronto |
+| degrau 4 | recalibração da saída, SPSA retomável | a fazer |
 
 A tradução para Qiskit é escrita à mão (sem o plugin `pennylane-qiskit`) e
 conferida pelo degrau 0b. No 0b, o ⟨Z⟩ sai do `StatevectorEstimator`; no
@@ -367,6 +393,8 @@ Por dobra, em `main_results_hardware/binary/fold_XX/h1_vqc/`:
 | `rung1_z_<conjunto>.npz`, `rung1_runs.csv`, `rung1_summary.json` | degrau 1: ⟨Z⟩ de cada execução, métricas, piso de ruído |
 | `transpiled_<backend>.qpy`, `transpile_<backend>.json` | circuito congelado dos degraus 2 a 4 |
 | `rung2_<backend>_z_<conjunto>.npz`, `predictions_rung2_<backend>_*.csv`, `rung2_<backend>_summary.json` | degrau 2 |
+| `rung3_<backend>_jobs.json` | `job_id` de cada job enviado, horário, segundos de QPU |
+| `rung3_<backend>_r<nível>_test_sub_z.npz`, `predictions_rung3_<backend>_r<nível>_test_sub.csv`, `rung3_<backend>_summary.json` | degrau 3 (o piloto usa o prefixo `rung3_piloto`) |
 
 E, uma vez por cenário, `main_results_hardware/binary/_backend/<backend>/`:
 modelo de ruído, `target`, propriedades e data da calibração.
@@ -375,17 +403,31 @@ Degraus 1 e 2, depois do 0 e do 0b, sem refazer a exportação:
 
 ```bash
 nice -n 19 ~/hwenv/bin/python run_hardware.py rung1 --results_dir ../main_results
-nice -n 19 ~/hwenv/bin/python run_hardware.py rung2 --results_dir ../main_results     --backend fake_torino --threads 4
+nice -n 19 ~/hwenv/bin/python run_hardware.py rung2 --results_dir ../main_results --backend fake_torino --threads 4
 ```
 
-O `all` roda tudo, e o degrau 2 só se houver `--backend` (ou `BACKEND=...` no
-script do servidor).
+Degrau 3, com a conta da IBM salva no servidor e `<backend>` o nome da QPU
+(ex.: `ibm_torino`):
+
+```bash
+# degrau 2 no backend real (lê o retrato, transpila e congela o QPY; sem QPU)
+nice -n 19 ~/hwenv/bin/python run_hardware.py rung2 --results_dir ../main_results --backend <backend> --threads 4
+# plano do piloto, sem enviar nada
+~/hwenv/bin/python run_hardware.py rung3 --results_dir ../main_results --backend <backend> --pilot
+# piloto de fato (gasta QPU)
+~/hwenv/bin/python run_hardware.py rung3 --results_dir ../main_results --backend <backend> --pilot --confirm-qpu
+# degrau 3 completo (gasta QPU)
+~/hwenv/bin/python run_hardware.py rung3 --results_dir ../main_results --backend <backend> --confirm-qpu
+```
+
+O `all` roda os degraus 0 a 2, e o 2 só se houver `--backend` (ou `BACKEND=...`
+no script do servidor). O degrau 3 nunca entra no `all`.
 
 O comando sai com código 1 se o degrau 0 ou o 0b falhar. A exportação não é
 refeita se já existir (`--force` refaz).
 
-Saídas dos degraus 3 e 4, no mesmo lugar: ⟨Z⟩ e predições por braço, o log
-do SPSA, os `job_id` e as propriedades do backend no momento do job. A tabela final
+Saídas do degrau 4, no mesmo lugar: ⟨Z⟩ e predições por braço, o log do SPSA
+e os `job_id`. A tabela final
 de braços por animal vai em `main_results_hardware/binary/_tabelas/hardware_by_subject.csv`.
 
 ## Riscos

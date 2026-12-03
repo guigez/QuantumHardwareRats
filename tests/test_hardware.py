@@ -287,3 +287,109 @@ def test_qpy_de_outra_arquitetura_e_recusado(tmp_path):
     hw.transpiled_circuit(tmp_path, _head("strongly", 3, 2), target, "fake_manila")
     with pytest.raises(ValueError):
         hw.transpiled_circuit(tmp_path, _head("basic", 3, 2), target, "fake_manila")
+
+
+# ==========================================================================
+# Degrau 3 (modo local do Runtime com backend falso: sem conta, sem custo)
+# ==========================================================================
+def _familia_com_rung2(familia_treinada):
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
+    hw.run_rung2(out, nomes, out.parent / "_backend" / "fake_manila", "fake_manila",
+                 shots=256, seed=3, batch=6, threads=1, sets=["test_sub"])
+    return nomes, out
+
+
+def test_rung3_local_grava_e_nao_reenvia(familia_treinada):
+    pytest.importorskip("qiskit_ibm_runtime")
+    nomes, out = _familia_com_rung2(familia_treinada)
+    be = hw.get_backend("fake_manila")
+    r = hw.run_rung3(out, nomes, be, None, "fake_manila", (0, 1), shots=512)
+    assert set(r["execucoes"]) == {"r0", "r1"}
+    for nivel in (0, 1):
+        chave = f"rung3_fake_manila_r{nivel}_test_sub"
+        assert (out / f"{chave}_z.npz").exists()
+        assert (out / f"predictions_{chave}.csv").exists()
+        assert (out / f"metrics_{chave}_reweighted.csv").exists()
+    jobs = json.loads((out / "rung3_fake_manila_jobs.json").read_text())
+    assert all(j["concluido"] for j in jobs.values())
+    # Com o resultado gravado, nada e enviado: nem o backend e usado.
+    mensagens = []
+    hw.run_rung3(out, nomes, object(), None, "fake_manila", (0, 1), shots=512,
+                 log=mensagens.append)
+    assert all("ja tem resultado" in m for m in mensagens) and len(mensagens) == 2
+    assert json.loads((out / "rung3_fake_manila_jobs.json").read_text()) == jobs
+    assert [p["estado"] for p in hw.rung3_plan(out, "fake_manila")] == ["pronto", "pronto"]
+
+
+class _JobGravado:
+    def __init__(self, z):
+        self._z = z
+
+    def result(self):
+        dados = type("D", (), {"evs": self._z, "stds": np.zeros_like(self._z)})()
+        return [type("R", (), {"data": dados})()]
+
+    def usage(self):
+        return 2.5
+
+    def metrics(self):
+        return {"usage": {"quantum_seconds": 2.5}}
+
+
+class _ServicoFalso:
+    def __init__(self, z):
+        self.z, self.pedidos = z, []
+
+    def job(self, job_id):
+        self.pedidos.append(job_id)
+        return _JobGravado(self.z)
+
+
+def test_rung3_retoma_pelo_job_id(familia_treinada):
+    """Se o programa caiu depois de enviar, busca o job em vez de pagar de novo."""
+    pytest.importorskip("qiskit_ibm_runtime")
+    nomes, out = _familia_com_rung2(familia_treinada)
+    head = hw.Head.load(out / "head.npz")
+    z = hw.expvals_pennylane(head, hw.load_angles(out, "test_sub")["theta"])
+    (out / "rung3_ibm_teste_jobs.json").write_text(json.dumps(
+        {"rung3_ibm_teste_r0_test_sub": {"job_id": "abc123", "resilience_level": 0}}))
+    shutil.copy(out / "transpiled_fake_manila.qpy", out / "transpiled_ibm_teste.qpy")
+    shutil.copy(out / "transpile_fake_manila.json", out / "transpile_ibm_teste.json")
+    svc = _ServicoFalso(z)
+    r = hw.run_rung3(out, nomes, object(), svc, "ibm_teste", (0,))
+    assert svc.pedidos == ["abc123"]
+    e = r["execucoes"]["r0"]
+    assert e["job_id"] == "abc123" and e["qpu_segundos"] == 2.5 and e["trocas_vs_rung0"] == 0
+
+
+def test_rung3_sem_o_qpy_do_degrau2_falha(familia_treinada):
+    pytest.importorskip("qiskit_ibm_runtime")
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
+    with pytest.raises(FileNotFoundError):
+        hw.run_rung3(out, nomes, object(), None, "ibm_teste")
+
+
+def test_cli_rung3_sem_confirmacao_nao_envia(familia_treinada):
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    raiz = Path(__file__).resolve().parents[1]
+    saida = tmp = results.parent / "hw"
+    base = [sys.executable, str(raiz / "run_hardware.py")]
+    comum = ["--results_dir", str(results), "--out_dir", str(saida)]
+    r = subprocess.run(base + ["export", *comum, "--images_dir", str(img_dir), "--device", "cpu"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = subprocess.run(base + ["rung3", *comum, "--backend", "ibm_teste", "--pilot"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Nada enviado" in r.stdout and "rung3_piloto_ibm_teste_r0_test_sub" in r.stdout
+    assert not list(tmp.rglob("rung3_*"))
+    # Com backend falso nao precisa de confirmacao: e o ensaio local do degrau 3.
+    r = subprocess.run(base + ["rung2", *comum, "--backend", "fake_manila", "--threads", "1"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = subprocess.run(base + ["rung3", *comum, "--backend", "fake_manila"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "degrau 3 r0 test_sub" in r.stdout and "degrau 3 r1 test_sub" in r.stdout

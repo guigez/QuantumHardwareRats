@@ -39,5 +39,14 @@
       "test_sub"
     ]
   },
-  "_nota": "Exportacao e degraus 0 e 0b (docs/desenho_hardware.md). Uma semente por conjunto (subset_seed + posicao). test_sub sai do animal de teste e val_sub do animal de validacao, ambos balanceados por classe; as metricas do test_sub saem tambem reponderadas para a proporcao real das classes no animal. calib sai dos animais de treino, estratificado por animal e classe. Tolerancias: rung0 compara a exportacao com o predictions_test.csv do grid; como o grid rodou na GPU (TF32) e a exportacao na CPU, aceita troca de classe so em quadro com margem < rung0_margin_tol no grid, |F1 export - F1 grid| <= rung0_f1_tol e max |dp| < rung0_prob_tol; rung0b compara os <Z_i> do PennyLane com os do Qiskit. rung1: shots finitos sem ruido; o piso de ruido e o desvio do F1 no test_sub com floor_shots. rung2: backend null = pulado no 'all'; passe --backend (ibm_<nome> com a conta salva, ou fake_<nome> sem conta). O ruido e o target ficam congelados em <out>/<task>/_backend/<backend>/ e o circuito transpilado em cada dobra (transpiled_<backend>.qpy); nenhum dos dois e refeito automaticamente."
+  "rung3": {
+    "shots": 1024,
+    "resilience_levels": [
+      0,
+      1
+    ],
+    "set": "test_sub",
+    "pilot_n": 100
+  },
+  "_nota": "Exportacao e degraus 0 e 0b (docs/desenho_hardware.md). Uma semente por conjunto (subset_seed + posicao). test_sub sai do animal de teste e val_sub do animal de validacao, ambos balanceados por classe; as metricas do test_sub saem tambem reponderadas para a proporcao real das classes no animal. calib sai dos animais de treino, estratificado por animal e classe. Tolerancias: rung0 compara a exportacao com o predictions_test.csv do grid; como o grid rodou na GPU (TF32) e a exportacao na CPU, aceita troca de classe so em quadro com margem < rung0_margin_tol no grid, |F1 export - F1 grid| <= rung0_f1_tol e max |dp| < rung0_prob_tol; rung0b compara os <Z_i> do PennyLane com os do Qiskit. rung1: shots finitos sem ruido; o piso de ruido e o desvio do F1 no test_sub com floor_shots. rung2: backend null = pulado no 'all'; passe --backend (ibm_<nome> com a conta salva, ou fake_<nome> sem conta). O ruido e o target ficam congelados em <out>/<task>/_backend/<backend>/ e o circuito transpilado em cada dobra (transpiled_<backend>.qpy); nenhum dos dois e refeito automaticamente. rung3: QPU real com o mesmo QPY do rung2 (rode o rung2 antes com o mesmo backend); um job por nivel de resiliencia, sem sessao (Open Plan); so envia com --confirm-qpu; --pilot roda pilot_n circuitos da primeira dobra para medir o custo."
 }
