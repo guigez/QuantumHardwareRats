@@ -157,6 +157,22 @@ def test_rung0_acusa_divergencia(familia_treinada):
     grid.to_csv(fam / "predictions_test.csv", index=False)
     r = hw.check_rung0(fam, out)
     assert not r["ok"] and r["classes_discordantes"] == 1
+    assert r["f1_macro_grid"] != r["f1_macro_export"]
+
+
+@pytest.mark.parametrize("p_alto,passa", [(0.504, True), (0.8, False)])
+def test_rung0_so_aceita_troca_na_fronteira(familia_treinada, p_alto, passa):
+    """GPU x CPU: troca de classe so e tolerada em quadro quase empatado no grid."""
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
+    grid = pd.read_csv(fam / "predictions_test.csv")
+    c = 1 - int(grid.loc[0, "y_pred"])
+    grid.loc[0, "y_pred"] = c
+    grid.loc[0, f"prob_{c}"], grid.loc[0, f"prob_{1 - c}"] = p_alto, 1 - p_alto
+    grid.to_csv(fam / "predictions_test.csv", index=False)
+    # f1_tol e prob_tol folgados: aqui so a margem decide
+    r = hw.check_rung0(fam, out, margin_tol=0.1, f1_tol=1.0, prob_tol=1.0)
+    assert r["classes_discordantes"] == 1 and r["ok"] is passa
 
 
 def test_rung0b_na_familia(familia_treinada):

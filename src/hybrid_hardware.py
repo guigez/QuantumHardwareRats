@@ -238,12 +238,28 @@ def load_angles(out_dir, nome: str) -> dict:
 # ==========================================================================
 # Degrau 0
 # ==========================================================================
-def check_rung0(family_dir, out_dir, prob_tol: float = 1e-4) -> dict:
+def _f1_macro(y_true, y_pred, k: int) -> float:
+    f1 = []
+    for c in range(k):
+        tp = int(((y_pred == c) & (y_true == c)).sum())
+        fp = int(((y_pred == c) & (y_true != c)).sum())
+        fn = int(((y_pred != c) & (y_true == c)).sum())
+        f1.append(2 * tp / (2 * tp + fp + fn) if tp + fp + fn else 0.0)
+    return float(np.mean(f1))
+
+
+def check_rung0(family_dir, out_dir, margin_tol: float = 0.1, f1_tol: float = 0.005,
+                prob_tol: float = 0.1) -> dict:
     """Exportacao x predictions_test.csv do grid, quadro a quadro.
 
-    Passa se todas as classes previstas batem e a maior diferenca de
-    probabilidade fica abaixo de `prob_tol`. Discordancias sao listadas com a
-    margem de decisao do grid, para separar quadro na fronteira de erro real.
+    O grid foi avaliado na GPU (convolucoes em TF32) e a exportacao pode rodar
+    na CPU (float32), entao a igualdade exata nao e esperada. Passa se:
+      - todo quadro do grid foi pareado com a exportacao;
+      - todo quadro que mudou de classe estava perto da fronteira no grid
+        (diferenca entre as duas maiores probabilidades < margin_tol);
+      - o F1 macro da exportacao fica a ate f1_tol do F1 do grid;
+      - a maior diferenca de probabilidade fica abaixo de prob_tol (pega erro
+        grosseiro que nao chega a trocar classe).
     """
     family_dir, out_dir = Path(family_dir), Path(out_dir)
     a = load_angles(out_dir, "test")
@@ -258,17 +274,27 @@ def check_rung0(family_dir, out_dir, prob_tol: float = 1e-4) -> dict:
                  - m[[f"pe_{j}" for j in range(k)]].to_numpy()).max(1)
     discord = m[m.y_pred != m.y_pred_export]
     p_grid = np.sort(discord[[f"prob_{j}" for j in range(k)]].to_numpy(), 1)
+    margens = (p_grid[:, -1] - p_grid[:, -2]) if len(discord) else np.zeros(0)
+    y = m.y_true.to_numpy().astype(int)
+    f1_grid = _f1_macro(y, m.y_pred.to_numpy().astype(int), k)
+    f1_export = _f1_macro(y, m.y_pred_export.to_numpy().astype(int), k)
     res = {
         "n_grid": int(len(grid)), "n_export": int(len(exp)), "nao_pareados": faltando,
         "classes_discordantes": int(len(discord)),
+        "max_margem_discordante": float(margens.max()) if len(margens) else 0.0,
         "max_abs_prob_diff": float(dif.max()) if len(dif) else float("nan"),
-        "prob_tol": prob_tol,
+        "f1_macro_grid": f1_grid, "f1_macro_export": f1_export,
+        "delta_f1_macro": f1_export - f1_grid,
+        "margin_tol": margin_tol, "f1_tol": f1_tol, "prob_tol": prob_tol,
         "discordancias": [{"filename": r.filename, "y_pred_grid": int(r.y_pred),
                            "y_pred_export": int(r.y_pred_export),
-                           "margem_grid": float(p[-1] - p[-2])}
-                          for r, p in zip(discord.itertuples(), p_grid)][:50],
+                           "margem_grid": float(g)}
+                          for r, g in zip(discord.itertuples(), margens)][:50],
     }
-    res["ok"] = bool(faltando == 0 and len(discord) == 0 and res["max_abs_prob_diff"] < prob_tol)
+    res["ok"] = bool(faltando == 0 and len(m) > 0
+                     and res["max_margem_discordante"] < margin_tol
+                     and abs(res["delta_f1_macro"]) <= f1_tol
+                     and res["max_abs_prob_diff"] < prob_tol)
     (out_dir / "rung0_check.json").write_text(json.dumps(res, indent=2))
     return res
 

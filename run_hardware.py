@@ -120,9 +120,12 @@ def main() -> int:
                                cfg["subset_sizes"], int(cfg["subset_seed"]),
                                batch_size=int(cfg.get("export_batch_size", 32)),
                                num_workers=args.num_workers)
-            r = hw.check_rung0(fam, out, float(cfg["rung0_prob_tol"]))
+            r = hw.check_rung0(fam, out, float(cfg["rung0_margin_tol"]),
+                               float(cfg["rung0_f1_tol"]), float(cfg["rung0_prob_tol"]))
             print(f"  degrau 0 (export x grid): {'OK' if r['ok'] else 'FALHOU'}  "
-                  f"{r['n_export']} quadros, {r['classes_discordantes']} classes diferentes, "
+                  f"{r['n_export']} quadros, {r['classes_discordantes']} classes diferentes "
+                  f"(margem max {r['max_margem_discordante']:.3f}), "
+                  f"F1 grid {r['f1_macro_grid']:.4f} x export {r['f1_macro_export']:.4f}, "
                   f"max |dp| = {r['max_abs_prob_diff']:.2e}, nao pareados = {r['nao_pareados']}")
             if not r["ok"]:
                 falhas.append(f"fold_{i:02d} degrau 0")

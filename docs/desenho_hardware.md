@@ -105,6 +105,29 @@ dobra, um **subconjunto fixo**, estratificado por classe:
 `predictions_test.csv` do treino. Se não baterem, a exportação dos ângulos tem
 erro.
 
+O grid foi avaliado na GPU, com convoluções em TF32, e a exportação roda na
+CPU em float32. Por isso a igualdade exata não é esperada. Na primeira
+exportação do binário, entre 2 e 8 quadros por dobra (0,1 a 0,3%) mudaram de
+classe e a maior diferença de probabilidade ficou entre 0,015 e 0,036. Todos
+esses quadros já estavam quase empatados no grid (margem ≤ 0,015). Repetir a
+exportação na CPU com o ambiente do próprio treino deu as mesmas 5 trocas no
+fold_00, então a causa é GPU × CPU e não a versão das bibliotecas.
+
+O critério passa se:
+
+- todo quadro do grid é pareado com a exportação;
+- todo quadro que mudou de classe tinha margem < 0,1 no grid (diferença entre
+  as duas maiores probabilidades);
+- |F1 macro da exportação − F1 macro do grid| ≤ 0,005;
+- a maior diferença de probabilidade é < 0,1.
+
+Um erro de exportação (pesos, pré-processamento, dobra trocada) muda centenas
+de quadros, inclusive longe da fronteira, e não passa. A exportação é feita uma
+vez, na CPU, e não é refeita depois do degrau 2, porque mudar os ângulos
+invalida os degraus seguintes. A referência de todas as comparações é o degrau
+0 calculado a partir desses ângulos. O artigo declara a exportação na CPU e
+reporta os dois F1.
+
 ### Degrau 0b: tradução para Qiskit
 
 O hardware IBM recebe um circuito Qiskit. O mesmo circuito é escrito à mão
@@ -306,7 +329,7 @@ Por dobra, em `main_results_hardware/binary/fold_XX/h1_vqc/`:
 | `head.npz` | pesos do circuito e da saída, e a arquitetura |
 | `angles_<conjunto>.npz` | θ, rótulo, sujeito, arquivo e as probabilidades da exportação |
 | `export_info.json` | máquina, dispositivo, versões, commits, sorteio |
-| `rung0_check.json` | exportação × `predictions_test.csv` do grid |
+| `rung0_check.json` | exportação × `predictions_test.csv` do grid: trocas de classe com a margem no grid, F1 dos dois lados |
 | `predictions_rung0_*.csv`, `metrics_rung0_*.csv` | degrau 0 no teste e no `test_sub` |
 | `rung0b_check.json` | PennyLane × Qiskit |
 
