@@ -262,7 +262,7 @@ def test_rung2_na_familia(familia_treinada):
     fold_csv, img_dir, nomes, fam, results, out = familia_treinada
     hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
     be_dir = out.parent / "_backend" / "fake_manila"
-    r = hw.run_rung2(out, nomes, be_dir, "fake_manila", shots=512, seed=3, batch=5, threads=1)
+    r = hw.run_rung2(out, nomes, be_dir, "fake_manila", shots=1024, seed=3, batch=5, threads=1)
     assert r["backend"]["backend"] == "fake_manila" and r["backend"]["calibracao"]
     for f in ("transpiled_fake_manila.qpy", "transpile_fake_manila.json",
               "predictions_rung2_fake_manila_test_sub.csv",
@@ -276,7 +276,7 @@ def test_rung2_na_familia(familia_treinada):
     # Segunda execucao: reusa o QPY e o retrato do backend, e da os mesmos <Z>.
     qpy_antes = (out / "transpiled_fake_manila.qpy").stat().st_mtime_ns
     z1 = np.load(out / "rung2_fake_manila_z_test.npz")["z"]
-    hw.run_rung2(out, nomes, be_dir, "fake_manila", shots=512, seed=3, batch=5, threads=1)
+    hw.run_rung2(out, nomes, be_dir, "fake_manila", shots=1024, seed=3, batch=5, threads=1)
     assert (out / "transpiled_fake_manila.qpy").stat().st_mtime_ns == qpy_antes
     np.testing.assert_array_equal(np.load(out / "rung2_fake_manila_z_test.npz")["z"], z1)
 
@@ -295,9 +295,40 @@ def test_qpy_de_outra_arquitetura_e_recusado(tmp_path):
 def _familia_com_rung2(familia_treinada):
     fold_csv, img_dir, nomes, fam, results, out = familia_treinada
     hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
+    hw.ensure_calib_qpu(out, 4, seed=5)
     hw.run_rung2(out, nomes, out.parent / "_backend" / "fake_manila", "fake_manila",
-                 shots=256, seed=3, batch=6, threads=1, sets=["test_sub"])
+                 shots=256, seed=3, batch=6, threads=1, sets=["test_sub", "calib_qpu"])
     return nomes, out
+
+
+def test_calib_qpu_e_estratificado_e_fixo(familia_treinada):
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
+    a = hw.ensure_calib_qpu(out, 4, seed=5)
+    calib = hw.load_angles(out, "calib")
+    assert len(a["y"]) == 4
+    np.testing.assert_array_equal(a["theta"], calib["theta"][a["idx_in_calib"]])
+    for s in (2, 3):                                  # 1 por animal e classe
+        for c in (0, 1):
+            assert ((a["subject"] == s) & (a["y"] == c)).sum() == 1
+    np.testing.assert_array_equal(hw.ensure_calib_qpu(out, 4, seed=5)["idx_in_calib"],
+                                  a["idx_in_calib"])
+    with pytest.raises(ValueError):                   # outro tamanho nao sobrescreve
+        hw.ensure_calib_qpu(out, 6, seed=5)
+
+
+def test_rung2_com_outros_shots_nao_sobrescreve(familia_treinada):
+    pytest.importorskip("qiskit_aer")
+    nomes, out = _familia_com_rung2(familia_treinada)
+    assert (out / "rung2_fake_manila_s256_z_calib_qpu.npz").exists()
+    assert not (out / "rung2_fake_manila_z_test_sub.npz").exists()
+    # Rodar um conjunto sozinho da os mesmos <Z> que junto com os outros.
+    z = np.load(out / "rung2_fake_manila_s256_z_calib_qpu.npz")["z"]
+    hw.run_rung2(out, nomes, out.parent / "_backend" / "fake_manila", "fake_manila",
+                 shots=256, seed=3, batch=6, threads=1, sets=["calib_qpu"])
+    np.testing.assert_array_equal(np.load(out / "rung2_fake_manila_s256_z_calib_qpu.npz")["z"], z)
+    resumo = json.loads((out / "rung2_fake_manila_s256_summary.json").read_text())
+    assert set(resumo["por_conjunto"]) == {"test_sub", "calib_qpu"}
 
 
 def test_rung3_local_grava_e_nao_reenvia(familia_treinada):
@@ -307,28 +338,48 @@ def test_rung3_local_grava_e_nao_reenvia(familia_treinada):
     r = hw.run_rung3(out, nomes, be, None, "fake_manila", (0, 1), shots=512)
     assert set(r["execucoes"]) == {"r0", "r1"}
     for nivel in (0, 1):
-        chave = f"rung3_fake_manila_r{nivel}_test_sub"
-        assert (out / f"{chave}_z.npz").exists()
-        assert (out / f"predictions_{chave}.csv").exists()
-        assert (out / f"metrics_{chave}_reweighted.csv").exists()
+        chave = f"rung3_fake_manila_s512_r{nivel}"
+        e = r["execucoes"][f"r{nivel}"]
+        assert e["n_circuitos"] == 4 + 4 and set(e["por_conjunto"]) == {"test_sub", "calib_qpu"}
+        for conj in ("test_sub", "calib_qpu"):
+            assert (out / f"{chave}_{conj}_z.npz").exists()
+            assert (out / f"predictions_{chave}_{conj}.csv").exists()
+        assert (out / f"metrics_{chave}_test_sub_reweighted.csv").exists()
+        assert not (out / f"metrics_{chave}_calib_qpu_reweighted.csv").exists()
     jobs = json.loads((out / "rung3_fake_manila_jobs.json").read_text())
-    assert all(j["concluido"] for j in jobs.values())
+    assert all(j["concluido"] for j in jobs.values()) and len(jobs) == 2
+    assert all(j["max_execution_time"] is None for j in jobs.values())   # so na QPU
     # Com o resultado gravado, nada e enviado: nem o backend e usado.
     mensagens = []
     hw.run_rung3(out, nomes, object(), None, "fake_manila", (0, 1), shots=512,
                  log=mensagens.append)
     assert all("ja tem resultado" in m for m in mensagens) and len(mensagens) == 2
     assert json.loads((out / "rung3_fake_manila_jobs.json").read_text()) == jobs
-    assert [p["estado"] for p in hw.rung3_plan(out, "fake_manila")] == ["pronto", "pronto"]
+    assert [p["estado"] for p in hw.rung3_plan(out, "fake_manila", shots=512)] == ["pronto"] * 2
+    # Outro numero de shots e outro job.
+    assert [p["estado"] for p in hw.rung3_plan(out, "fake_manila", shots=1024)] == ["novo"] * 2
+
+
+def test_piloto_pega_as_duas_classes(familia_treinada):
+    pytest.importorskip("qiskit_ibm_runtime")
+    nomes, out = _familia_com_rung2(familia_treinada)
+    r = hw.run_rung3(out, nomes, hw.get_backend("fake_manila"), None, "fake_manila", (0,),
+                     shots=256, sets=["test_sub"], n_max=2, nome="rung3_piloto")
+    pred = pd.read_csv(out / "predictions_rung3_piloto_fake_manila_s256_r0_test_sub.csv")
+    assert len(pred) == 2 and set(pred.y_true) == {0, 1}
+    assert r["n_por_conjunto"] == {"test_sub": 2}
 
 
 class _JobGravado:
-    def __init__(self, z):
-        self._z = z
+    def __init__(self, zs):
+        self._zs = zs
 
     def result(self):
-        dados = type("D", (), {"evs": self._z, "stds": np.zeros_like(self._z)})()
-        return [type("R", (), {"data": dados})()]
+        saida = []
+        for z in self._zs:
+            dados = type("D", (), {"evs": z, "stds": np.zeros_like(z)})()
+            saida.append(type("R", (), {"data": dados})())
+        return saida
 
     def usage(self):
         return 2.5
@@ -338,12 +389,12 @@ class _JobGravado:
 
 
 class _ServicoFalso:
-    def __init__(self, z):
-        self.z, self.pedidos = z, []
+    def __init__(self, zs):
+        self.zs, self.pedidos = zs, []
 
     def job(self, job_id):
         self.pedidos.append(job_id)
-        return _JobGravado(self.z)
+        return _JobGravado(self.zs)
 
 
 def test_rung3_retoma_pelo_job_id(familia_treinada):
@@ -351,16 +402,19 @@ def test_rung3_retoma_pelo_job_id(familia_treinada):
     pytest.importorskip("qiskit_ibm_runtime")
     nomes, out = _familia_com_rung2(familia_treinada)
     head = hw.Head.load(out / "head.npz")
-    z = hw.expvals_pennylane(head, hw.load_angles(out, "test_sub")["theta"])
+    zs = [hw.expvals_pennylane(head, hw.load_angles(out, c)["theta"])
+          for c in ("test_sub", "calib_qpu")]
     (out / "rung3_ibm_teste_jobs.json").write_text(json.dumps(
-        {"rung3_ibm_teste_r0_test_sub": {"job_id": "abc123", "resilience_level": 0}}))
+        {"rung3_ibm_teste_s512_r0": {"job_id": "abc123", "resilience_level": 0}}))
     shutil.copy(out / "transpiled_fake_manila.qpy", out / "transpiled_ibm_teste.qpy")
     shutil.copy(out / "transpile_fake_manila.json", out / "transpile_ibm_teste.json")
-    svc = _ServicoFalso(z)
+    svc = _ServicoFalso(zs)
     r = hw.run_rung3(out, nomes, object(), svc, "ibm_teste", (0,))
     assert svc.pedidos == ["abc123"]
     e = r["execucoes"]["r0"]
-    assert e["job_id"] == "abc123" and e["qpu_segundos"] == 2.5 and e["trocas_vs_rung0"] == 0
+    assert e["job_id"] == "abc123" and e["qpu_segundos"] == 2.5
+    assert e["qpu_segundos_por_shot"] == pytest.approx(2.5 / (8 * 512))
+    assert all(c["trocas_vs_rung0"] == 0 for c in e["por_conjunto"].values())
 
 
 def test_rung3_sem_o_qpy_do_degrau2_falha(familia_treinada):
@@ -368,31 +422,35 @@ def test_rung3_sem_o_qpy_do_degrau2_falha(familia_treinada):
     fold_csv, img_dir, nomes, fam, results, out = familia_treinada
     hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
     with pytest.raises(FileNotFoundError):
-        hw.run_rung3(out, nomes, object(), None, "ibm_teste")
+        hw.run_rung3(out, nomes, object(), None, "ibm_teste", sets=["test_sub"])
 
 
 def test_cli_rung3_sem_confirmacao_nao_envia(familia_treinada):
     fold_csv, img_dir, nomes, fam, results, out = familia_treinada
     raiz = Path(__file__).resolve().parents[1]
-    saida = tmp = results.parent / "hw"
+    saida = results.parent / "hw"
     base = [sys.executable, str(raiz / "run_hardware.py")]
     comum = ["--results_dir", str(results), "--out_dir", str(saida)]
     r = subprocess.run(base + ["export", *comum, "--images_dir", str(img_dir), "--device", "cpu"],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
-    r = subprocess.run(base + ["rung3", *comum, "--backend", "ibm_teste", "--pilot"],
+    r = subprocess.run(base + ["rung3", *comum, "--backend", "ibm_teste", "--resilience", "0"],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "Nada enviado" in r.stdout and "rung3_piloto_ibm_teste_r0_test_sub" in r.stdout
-    assert not list(tmp.rglob("rung3_*"))
-    # Com backend falso nao precisa de confirmacao: e o ensaio local do degrau 3.
-    r = subprocess.run(base + ["rung2", *comum, "--backend", "fake_manila", "--threads", "1"],
+    assert "Nada enviado" in r.stdout and "rung3_ibm_teste_s512_r0" in r.stdout
+    assert "_r1" not in r.stdout
+    assert not list(saida.rglob("rung3_*"))
+    assert list(saida.rglob("angles_calib_qpu.npz"))       # derivado, sem custo
+    # Com backend falso pequeno nao precisa de confirmacao: e o ensaio local.
+    r = subprocess.run(base + ["rung2", *comum, "--backend", "fake_manila", "--threads", "1",
+                               "--shots", "512", "--sets", "test_sub", "calib_qpu"],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     r = subprocess.run(base + ["rung3", *comum, "--backend", "fake_manila"],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "degrau 3 r0 test_sub" in r.stdout and "degrau 3 r1 test_sub" in r.stdout
+    assert "degrau 3 r0: job" in r.stdout and "degrau 3 r1: job" in r.stdout
+    assert "calib_qpu" in r.stdout
 
 
 def test_rung3_local_recusa_backend_grande(tmp_path):

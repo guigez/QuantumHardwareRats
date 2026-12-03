@@ -20,7 +20,8 @@ precisam de QPU:
   degrau 2   O circuito transpilado uma vez para o backend (congelado em QPY)
              roda no Aer com o modelo de ruido dele (congelado em disco).
   degrau 3   O mesmo QPY na QPU (EstimatorV2 do Runtime), resiliencia 0 e 1,
-             um job por nivel, sem sessao; job_id gravado antes de esperar.
+             um job por dobra e nivel com o test_sub e o calib_qpu (que o 4b
+             usa), sem sessao; job_id gravado antes de esperar.
 
 A pasta do treino (`family_dir`, ex.: main_results/binary/fold_00/h1_vqc) so
 e lida. Tudo e gravado em `out_dir`, que o run_hardware.py monta espelhando a
@@ -237,6 +238,33 @@ def export_fold(family_dir, out_dir, fold_csv, images_dir, device, sizes: dict, 
             "_env": run_environment()}
     (out / "export_info.json").write_text(json.dumps(info, indent=2, default=str))
     return out
+
+
+# Conjuntos que os degraus aceitam. calib_qpu e derivado do calib (ensure_calib_qpu);
+# a posicao aqui fixa a semente de cada conjunto nos degraus 1 e 2.
+SETS_ALL = ("test", "test_sub", "calib", "val_sub", "calib_qpu")
+
+
+def ensure_calib_qpu(out_dir, n: int = 256, seed: int = 2036) -> dict:
+    """angles_calib_qpu.npz: `n` quadros do calib, estratificado por animal e classe.
+
+    Derivado dos angulos ja exportados (nao toca imagem nem ResNet), entao nao
+    muda nenhum degrau anterior. Gravado uma vez; depois so e lido. E o calib
+    que vai a QPU, no mesmo job do test_sub, para o 4b.
+    """
+    out = Path(out_dir)
+    p = out / "angles_calib_qpu.npz"
+    if p.exists():
+        a = load_angles(out, "calib_qpu")
+        if int(a["n_pedido"]) != n or int(a["seed"]) != seed:
+            raise ValueError(f"{p} foi sorteado com n={int(a['n_pedido'])}, semente "
+                             f"{int(a['seed'])}; a configuracao pede n={n}, semente {seed}")
+        return a
+    c = load_angles(out, "calib")
+    idx = stratified_indices(c["y"], n, seed, groups=c["subject"])
+    np.savez(p, **{k: v[idx] for k, v in c.items()}, idx_in_calib=idx,
+             n_pedido=n, seed=seed)
+    return load_angles(out, "calib_qpu")
 
 
 def load_angles(out_dir, nome: str) -> dict:
@@ -778,12 +806,14 @@ def run_rung2(out_dir, class_names: list[str], backend_dir, backend_name: str,
               log=print) -> dict:
     """Degrau 2: o circuito transpilado para o backend, no Aer com o ruido dele.
 
-    Grava, com <tag> = nome do backend:
+    Grava, com <tag> = nome do backend e <ftag> = <tag> com 1024 shots ou
+    <tag>_s<shots> com outro numero (para nao sobrescrever a execucao de 1024):
       transpiled_<tag>.qpy, transpile_<tag>.json  circuito congelado (degraus 2 a 4)
-      rung2_<tag>_z_<conjunto>.npz                <Z> de cada repeticao: (rep, N, n)
-      predictions_rung2_<tag>_<conjunto>.csv      repeticao 0, formato do classico
-      rung2_<tag>_summary.json                    metricas, encolhimento dos <Z>,
-                                                  backend e transpilacao
+      rung2_<ftag>_z_<conjunto>.npz               <Z> de cada repeticao: (rep, N, n)
+      predictions_rung2_<ftag>_<conjunto>.csv     repeticao 0, formato do classico
+      rung2_<ftag>_summary.json                   metricas, encolhimento dos <Z>,
+                                                  backend e transpilacao (acumula
+                                                  conjuntos de execucoes anteriores)
     """
     out = Path(out_dir)
     head = Head.load(out / "head.npz")
@@ -792,10 +822,17 @@ def run_rung2(out_dir, class_names: list[str], backend_dir, backend_name: str,
     tag = binfo["backend"]
     t, tinfo = transpiled_circuit(out, head, target, tag, optimization_level, seed_transpiler)
     m = with_measurements(t)
+    ftag = tag if int(shots) == 1024 else f"{tag}_s{int(shots)}"
     teste = load_angles(out, "test")
+    resumo_path = out / f"rung2_{ftag}_summary.json"
+    anterior = json.loads(resumo_path.read_text()) if resumo_path.exists() else {}
     resumo = {"backend": binfo, "transpilacao": tinfo, "shots": shots, "reps": reps,
-              "seed": seed, "batch": batch, "por_conjunto": {}}
-    for si, conj in enumerate(sets):
+              "seed": seed, "batch": batch,
+              "por_conjunto": anterior.get("por_conjunto", {})}
+    for conj in sets:
+        # Semente pela posicao em SETS_ALL, nao na lista pedida: rodar so um
+        # conjunto da os mesmos <Z> que roda-lo junto com os outros.
+        si = SETS_ALL.index(conj)
         a = teste if conj == "test" else load_angles(out, conj)
         z0 = expvals_pennylane(head, a["theta"])
         pred0 = head.probabilities(z0).argmax(1)
@@ -810,16 +847,16 @@ def run_rung2(out_dir, class_names: list[str], backend_dir, backend_name: str,
             Z[r] = z
             p = head.probabilities(z)
             if r == 0:
-                save_predictions(out, f"rung2_{tag}_{conj}", a, z, p, class_names, reference=ref)
+                save_predictions(out, f"rung2_{ftag}_{conj}", a, z, p, class_names, reference=ref)
             linha = _linha_metricas(a, p.argmax(1), pred0, z, z0, k, w_rep)
             # Encolhimento: inclinacao de z contra o z exato (1 = sem perda de contraste).
             linha["encolhimento"] = float((z * z0).sum() / (z0 * z0).sum())
             execs.append(linha)
-        np.savez_compressed(out / f"rung2_{tag}_z_{conj}.npz", z=Z, shots=shots, seed=seed,
+        np.savez_compressed(out / f"rung2_{ftag}_z_{conj}.npz", z=Z, shots=shots, seed=seed,
                             filename=a["filename"])
         resumo["por_conjunto"][conj] = {
             "rung0": _linha_metricas(a, pred0, pred0, z0, z0, k, w_rep), "execucoes": execs}
-    (out / f"rung2_{tag}_summary.json").write_text(json.dumps(resumo, indent=2))
+    resumo_path.write_text(json.dumps(resumo, indent=2))
     return resumo
 
 
@@ -856,42 +893,63 @@ def _save_jobs(out: Path, tag: str, jobs: dict) -> None:
     tmp.replace(p)
 
 
-def rung3_plan(out_dir, tag: str, resilience_levels=(0, 1), conjunto: str = "test_sub",
-               n_max: int | None = None, nome: str = "rung3") -> list[dict]:
-    """O que o degrau 3 faria nesta dobra: um job por nivel de resiliencia,
-    marcando os que ja tem resultado ou job enviado (nao custam de novo)."""
+def job_key(nome: str, tag: str, shots: int, r: int) -> str:
+    return f"{nome}_{tag}_s{int(shots)}_r{int(r)}"
+
+
+def _rung3_sets(out: Path, sets, n_max: int | None) -> dict:
+    """Angulos de cada conjunto do job. No piloto (`n_max`), um sorteio fixo do
+    test_sub com as duas classes (o test_sub e gravado agrupado por classe)."""
+    dados = {}
+    for conj in sets:
+        a = load_angles(out, conj)
+        if n_max is not None and n_max < len(a["y"]):
+            idx = stratified_indices(a["y"], n_max, seed=0)
+            a = {k: (v[idx] if v.ndim and len(v) == len(a["y"]) else v) for k, v in a.items()}
+        dados[conj] = a
+    return dados
+
+
+def rung3_plan(out_dir, tag: str, resilience_levels=(0, 1), sets=("test_sub", "calib_qpu"),
+               shots: int = 512, n_max: int | None = None, nome: str = "rung3") -> list[dict]:
+    """O que o degrau 3 faria nesta dobra: um job por nivel de resiliencia, com
+    todos os `sets`, marcando os que ja tem resultado ou ja foram enviados."""
     out = Path(out_dir)
-    n = len(load_angles(out, conjunto)["y"])
-    n = n if n_max is None else min(n, n_max)
+    n = sum(len(a["y"]) for a in _rung3_sets(out, sets, n_max).values())
     jobs = _load_jobs(out, tag)
     plano = []
     for r in resilience_levels:
-        chave = f"{nome}_{tag}_r{r}_{conjunto}"
-        if (out / f"{chave}_z.npz").exists():
+        chave = job_key(nome, tag, shots, r)
+        if all((out / f"{chave}_{c}_z.npz").exists() for c in sets):
             estado = "pronto"
-        elif chave in jobs:
+        elif chave in jobs and not jobs[chave].get("erro"):
             estado = "enviado"
         else:
             estado = "novo"
-        plano.append({"chave": chave, "resilience_level": r, "n_circuitos": n, "estado": estado})
+        plano.append({"chave": chave, "resilience_level": int(r), "n_circuitos": n,
+                      "conjuntos": list(sets), "estado": estado})
     return plano
 
 
 def run_rung3(out_dir, class_names: list[str], backend, service, tag: str,
-              resilience_levels=(0, 1), shots: int = 1024, conjunto: str = "test_sub",
-              n_max: int | None = None, nome: str = "rung3", log=print) -> dict:
-    """Degrau 3: o circuito transpilado do degrau 2 (mesmo QPY) na QPU, sem ajuste.
+              resilience_levels=(0, 1), shots: int = 512,
+              sets=("test_sub", "calib_qpu"), n_max: int | None = None,
+              nome: str = "rung3", seconds_per_shot: float = 0.000283,
+              max_time_factor: float = 2.0, log=print) -> dict:
+    """Degrau 3 (e 4a): o circuito transpilado do degrau 2 (mesmo QPY) na QPU.
 
-    Um job por nivel de resiliencia, cada um com todos os quadros do conjunto
-    (um circuito parametrizado, um conjunto de parametros por quadro). Sem
-    sessao: roda no Open Plan.
+    Um job por nivel de resiliencia, com todos os `sets` (um PUB cada) e um
+    conjunto de parametros por quadro. O test_sub e o calib_qpu no mesmo job
+    veem a mesma calibracao, o que o 4b precisa, sem sessao (Open Plan).
 
-    Os jobs custam tempo de QPU, entao nada e enviado duas vezes:
+    Os jobs custam tempo de QPU, entao:
       - o job_id e gravado em rung3_<tag>_jobs.json ANTES de esperar o resultado;
       - se o programa cair, a proxima execucao busca o resultado pelo job_id;
-      - com o resultado gravado (<chave>_z.npz), o job nao e nem consultado.
+      - com o resultado gravado, o job nao e nem consultado;
+      - na QPU, max_execution_time = max_time_factor x a estimativa
+        (n circuitos x shots x seconds_per_shot): um job nao gasta alem disso.
 
-    `nome` = "rung3_piloto" e `n_max` = 100 fazem o piloto: so mede o custo.
+    `nome` = "rung3_piloto" e `n_max` fazem o piloto: so mede o custo.
     """
     from datetime import datetime, timezone
 
@@ -913,51 +971,64 @@ def run_rung3(out_dir, class_names: list[str], backend, service, tag: str,
                                 "(o degrau 3 usa o mesmo circuito transpilado)")
     t, tinfo = transpiled_circuit(out, head, None, tag)
     teste = load_angles(out, "test")
-    a = load_angles(out, conjunto)
-    if n_max is not None and n_max < len(a["y"]):
-        a = {k: v[:n_max] for k, v in a.items()}
-    ref = (teste["y"], teste["subject"]) if conjunto == "test_sub" else None
     _, x, w, obs = qiskit_circuit(head)
-    obs = [o.apply_layout(t.layout) for o in obs]
-    vals = parameter_values(t, x, w, head, a["theta"])
-    z0 = expvals_pennylane(head, a["theta"])
-    pred0 = head.probabilities(z0).argmax(1)
-    w_rep = reweighting(a["y"], a["subject"], *ref) if ref is not None and n_max is None else None
+    obs = list(o.apply_layout(t.layout) for o in obs)
+    k = len(class_names)
 
-    resumo_path = out / f"{nome}_{tag}_summary.json"
+    dados = _rung3_sets(out, sets, n_max)
+    prep = {}
+    for conj, a in dados.items():
+        z0 = expvals_pennylane(head, a["theta"])
+        reponderar = conj == "test_sub" and n_max is None
+        prep[conj] = {
+            "a": a, "vals": parameter_values(t, x, w, head, a["theta"]), "z0": z0,
+            "pred0": head.probabilities(z0).argmax(1),
+            "ref": (teste["y"], teste["subject"]) if reponderar else None,
+            "w_rep": (reweighting(a["y"], a["subject"], teste["y"], teste["subject"])
+                      if reponderar else None)}
+    n_total = sum(len(v["vals"]) for v in prep.values())
+    estimativa = n_total * int(shots) * seconds_per_shot
+
+    resumo_path = out / f"{nome}_{tag}_s{int(shots)}_summary.json"
     resumo = json.loads(resumo_path.read_text()) if resumo_path.exists() else {}
-    resumo.update({"backend": tag, "transpilacao": tinfo, "conjunto": conjunto,
-                   "n": int(len(pred0)), "shots": shots})
+    resumo.update({"backend": tag, "transpilacao": tinfo, "conjuntos": list(sets),
+                   "n_por_conjunto": {c: int(len(v["vals"])) for c, v in prep.items()},
+                   "shots": int(shots),
+                   "rung0": {c: _linha_metricas(v["a"], v["pred0"], v["pred0"], v["z0"], v["z0"],
+                                                k, v["w_rep"]) for c, v in prep.items()}})
     resumo.setdefault("execucoes", {})
     for r in resilience_levels:
-        chave = f"{nome}_{tag}_r{r}_{conjunto}"
-        z_path = out / f"{chave}_z.npz"
+        chave = job_key(nome, tag, shots, r)
         jobs = _load_jobs(out, tag)
-        if z_path.exists():
+        if all((out / f"{chave}_{c}_z.npz").exists() for c in sets):
             log(f"    {chave}: ja tem resultado, nada enviado")
             continue
         if chave in jobs and service is not None and not jobs[chave].get("erro"):
             log(f"    {chave}: buscando o job {jobs[chave]['job_id']} ja enviado")
             job = service.job(jobs[chave]["job_id"])
         else:
-            est = EstimatorV2(mode=backend,
-                              options={"default_shots": int(shots), "resilience_level": int(r)})
-            job = est.run([(t, list(obs), vals[:, None, :])])
+            opcoes = {"default_shots": int(shots), "resilience_level": int(r)}
+            if service is not None:
+                opcoes["max_execution_time"] = int(max(60, np.ceil(estimativa * max_time_factor)))
+            est = EstimatorV2(mode=backend, options=opcoes)
+            pubs = [(t, obs, prep[c]["vals"][:, None, :]) for c in sets]
+            job = est.run(pubs)
             jobs[chave] = {"job_id": job.job_id(), "resilience_level": int(r), "shots": int(shots),
-                           "n_circuitos": int(len(vals)), "conjunto": conjunto,
+                           "conjuntos": list(sets), "n_circuitos": int(n_total),
+                           "estimativa_qpu_s": round(estimativa, 1),
+                           "max_execution_time": opcoes.get("max_execution_time"),
                            "enviado_em": datetime.now(timezone.utc).isoformat(timespec="seconds")}
             _save_jobs(out, tag, jobs)
-            log(f"    {chave}: job {job.job_id()} enviado ({len(vals)} circuitos); esperando a fila")
+            log(f"    {chave}: job {job.job_id()} enviado ({n_total} circuitos, "
+                f"~{estimativa:.0f} s de QPU estimados); esperando a fila")
         try:
-            res = job.result()[0].data
+            resultados = job.result()
         except Exception as e:
-            # Job com erro (ex.: qubit do layout fora do ar): fica marcado, e a
-            # proxima execucao envia de novo em vez de buscar o mesmo job.
+            # Job com erro (ex.: qubit do layout fora do ar, tempo maximo
+            # estourado): fica marcado, e a proxima execucao envia de novo.
             jobs[chave]["erro"] = repr(e)[:500]
             _save_jobs(out, tag, jobs)
             raise
-        z = np.asarray(res.evs, dtype=float)
-        stds = np.asarray(res.stds, dtype=float)
         uso = None
         try:
             uso = float(job.usage())
@@ -967,8 +1038,6 @@ def run_rung3(out_dir, class_names: list[str], backend, service, tag: str,
             metricas = job.metrics()
         except Exception as e:  # noqa: BLE001
             metricas = {"erro": repr(e)}
-        np.savez_compressed(z_path, z=z, stds=stds, filename=a["filename"],
-                            job_id=jobs[chave]["job_id"])
         try:
             props = backend.properties()
             if props is not None:
@@ -976,20 +1045,26 @@ def run_rung3(out_dir, class_names: list[str], backend, service, tag: str,
                     json.dumps(props.to_dict(), indent=1, default=str))
         except Exception:  # noqa: BLE001
             pass
-        p = head.probabilities(z)
-        save_predictions(out, chave, a, z, p, class_names,
-                         reference=ref if w_rep is not None else None)
-        linha = _linha_metricas(a, p.argmax(1), pred0, z, z0, len(class_names), w_rep)
-        linha.update({"job_id": jobs[chave]["job_id"], "resilience_level": int(r),
-                      "encolhimento": float((z * z0).sum() / (z0 * z0).sum()),
-                      "qpu_segundos": uso,
-                      "qpu_segundos_por_circuito": None if uso is None else uso / len(z),
-                      "metricas_job": metricas})
-        resumo["execucoes"][f"r{r}"] = linha
-        jobs[chave]["concluido"] = True
-        jobs[chave]["qpu_segundos"] = uso
+        execucao = {"job_id": jobs[chave]["job_id"], "resilience_level": int(r),
+                    "n_circuitos": int(n_total), "qpu_segundos": uso,
+                    "qpu_segundos_por_circuito": None if uso is None else uso / n_total,
+                    "qpu_segundos_por_shot": None if uso is None else uso / (n_total * int(shots)),
+                    "metricas_job": metricas, "por_conjunto": {}}
+        for i, conj in enumerate(sets):
+            v = prep[conj]
+            dado = resultados[i].data
+            z = np.asarray(dado.evs, dtype=float)
+            np.savez_compressed(out / f"{chave}_{conj}_z.npz", z=z,
+                                stds=np.asarray(dado.stds, dtype=float),
+                                filename=v["a"]["filename"], job_id=jobs[chave]["job_id"])
+            p = head.probabilities(z)
+            save_predictions(out, f"{chave}_{conj}", v["a"], z, p, class_names, reference=v["ref"])
+            linha = _linha_metricas(v["a"], p.argmax(1), v["pred0"], z, v["z0"], k, v["w_rep"])
+            linha["encolhimento"] = float((z * v["z0"]).sum() / (v["z0"] * v["z0"]).sum())
+            execucao["por_conjunto"][conj] = linha
+        resumo["execucoes"][f"r{r}"] = execucao
+        jobs[chave].update({"concluido": True, "qpu_segundos": uso})
         _save_jobs(out, tag, jobs)
         resumo_path.write_text(json.dumps(resumo, indent=2, default=str))
-    resumo["rung0"] = _linha_metricas(a, pred0, pred0, z0, z0, len(class_names), w_rep)
     resumo_path.write_text(json.dumps(resumo, indent=2, default=str))
     return resumo
