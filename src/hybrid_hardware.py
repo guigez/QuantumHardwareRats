@@ -16,7 +16,9 @@ precisam de QPU:
              os do PennyLane. Toda diferenca nos degraus seguintes passa a ser
              fisica, nao de traducao.
 
-Arquivos, em <familia>/hardware/:
+A pasta do treino (`family_dir`, ex.: main_results/binary/fold_00/h1_vqc) so
+e lida. Tudo e gravado em `out_dir`, que o run_hardware.py monta espelhando a
+estrutura do treino (ex.: main_results_hardware/binary/fold_00/h1_vqc):
 
   head.npz              pesos do circuito e da saida, e a arquitetura
   angles_<conjunto>.npz theta, rotulo, sujeito, arquivo e as probabilidades
@@ -133,15 +135,14 @@ def angles_and_probs(model, loader, device):
             np.concatenate(S), np.array(F))
 
 
-def hardware_dir(family_dir: Path) -> Path:
-    return Path(family_dir) / "hardware"
-
-
-def export_fold(family_dir, fold_csv, images_dir, device, sizes: dict, seed: int,
+def export_fold(family_dir, out_dir, fold_csv, images_dir, device, sizes: dict, seed: int,
                 batch_size: int = 32, num_workers: int = 0) -> Path:
-    """Grava head.npz, angles_<conjunto>.npz e export_info.json de uma dobra."""
+    """Le o vencedor em `family_dir`; grava head.npz, angles_<conjunto>.npz e
+    export_info.json em `out_dir`."""
     family_dir = Path(family_dir)
-    out = hardware_dir(family_dir)
+    out = Path(out_dir)
+    if out.resolve() == family_dir.resolve():
+        raise ValueError("out_dir nao pode ser a pasta do treino")
     out.mkdir(parents=True, exist_ok=True)
 
     net_dir, config = load_winner(family_dir)
@@ -173,7 +174,8 @@ def export_fold(family_dir, fold_csv, images_dir, device, sizes: dict, seed: int
                          "por_classe": {int(c): int((y == c).sum()) for c in np.unique(y)}}
         print(f"    {nome:<9} {len(idx):>5} quadros  {sorteio[nome]['por_classe']}")
 
-    info = {"net_dir": str(net_dir), "fold_csv": str(fold_csv), "images_dir": str(images_dir),
+    info = {"family_dir": str(family_dir), "net_dir": str(net_dir),
+            "fold_csv": str(fold_csv), "images_dir": str(images_dir),
             "device": str(device), "machine": platform.node(), "platform": platform.platform(),
             "cuda_device": (torch.cuda.get_device_name(device)
                             if torch.device(device).type == "cuda" else None),
@@ -184,23 +186,23 @@ def export_fold(family_dir, fold_csv, images_dir, device, sizes: dict, seed: int
     return out
 
 
-def load_angles(family_dir, nome: str) -> dict:
-    d = np.load(hardware_dir(family_dir) / f"angles_{nome}.npz", allow_pickle=False)
+def load_angles(out_dir, nome: str) -> dict:
+    d = np.load(Path(out_dir) / f"angles_{nome}.npz", allow_pickle=False)
     return {k: d[k] for k in d.files}
 
 
 # ==========================================================================
 # Degrau 0
 # ==========================================================================
-def check_rung0(family_dir, prob_tol: float = 1e-4) -> dict:
+def check_rung0(family_dir, out_dir, prob_tol: float = 1e-4) -> dict:
     """Exportacao x predictions_test.csv do grid, quadro a quadro.
 
     Passa se todas as classes previstas batem e a maior diferenca de
     probabilidade fica abaixo de `prob_tol`. Discordancias sao listadas com a
     margem de decisao do grid, para separar quadro na fronteira de erro real.
     """
-    family_dir = Path(family_dir)
-    a = load_angles(family_dir, "test")
+    family_dir, out_dir = Path(family_dir), Path(out_dir)
+    a = load_angles(out_dir, "test")
     grid = pd.read_csv(family_dir / "predictions_test.csv")
     k = a["probs_export"].shape[1]
     exp = pd.DataFrame({"filename": a["filename"], "y_pred_export": a["probs_export"].argmax(1),
@@ -223,7 +225,7 @@ def check_rung0(family_dir, prob_tol: float = 1e-4) -> dict:
                           for r, p in zip(discord.itertuples(), p_grid)][:50],
     }
     res["ok"] = bool(faltando == 0 and len(discord) == 0 and res["max_abs_prob_diff"] < prob_tol)
-    (hardware_dir(family_dir) / "rung0_check.json").write_text(json.dumps(res, indent=2))
+    (out_dir / "rung0_check.json").write_text(json.dumps(res, indent=2))
     return res
 
 
@@ -323,18 +325,17 @@ def expvals_estimator(head: Head, theta: np.ndarray, estimator=None, circuit=Non
     return np.asarray(job.result()[0].data.evs, dtype=float)
 
 
-def run_rung0(family_dir, class_names: list[str]) -> dict:
+def run_rung0(out_dir, class_names: list[str]) -> dict:
     """Degrau 0 a partir dos angulos: <Z> exatos e predicoes no teste e no test_sub.
 
     Difere da exportacao so por rodar em float64 sobre theta gravado; o
     `max_abs_prob_diff_vs_export` mede essa diferenca.
     """
-    family_dir = Path(family_dir)
-    out = hardware_dir(family_dir)
+    out = Path(out_dir)
     head = Head.load(out / "head.npz")
     res = {}
     for conjunto in ("test", "test_sub"):
-        a = load_angles(family_dir, conjunto)
+        a = load_angles(out, conjunto)
         z = expvals_pennylane(head, a["theta"])
         p = head.probabilities(z)
         m = save_predictions(out, f"rung0_{conjunto}", a, z, p, class_names)
@@ -344,12 +345,11 @@ def run_rung0(family_dir, class_names: list[str]) -> dict:
     return res
 
 
-def check_rung0b(family_dir, conjunto: str = "test_sub", tol: float = 1e-6) -> dict:
+def check_rung0b(out_dir, conjunto: str = "test_sub", tol: float = 1e-6) -> dict:
     """PennyLane x Qiskit (vetor de estado exato) nos mesmos theta."""
-    family_dir = Path(family_dir)
-    out = hardware_dir(family_dir)
+    out = Path(out_dir)
     head = Head.load(out / "head.npz")
-    a = load_angles(family_dir, conjunto)
+    a = load_angles(out, conjunto)
     z_pl = expvals_pennylane(head, a["theta"])
     z_qk = expvals_estimator(head, a["theta"])
     p_pl, p_qk = head.probabilities(z_pl), head.probabilities(z_qk)

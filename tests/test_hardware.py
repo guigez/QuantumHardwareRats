@@ -7,6 +7,10 @@ Os testes do Qiskit sao pulados se ele nao estiver instalado
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -50,11 +54,17 @@ def test_sorteio_estratificado_e_reprodutivel():
     np.testing.assert_array_equal(a, hw.stratified_indices(y, 20, seed=3))
 
 
+SIZES = {"test_sub": 4, "calib": 6, "val_sub": 2}
+
+
 @pytest.fixture
 def familia_treinada(synthetic_fold, tmp_path):
-    """Uma pasta de familia como a do grid: net_000/, best_selection.json, predictions_test.csv."""
+    """Uma execucao como a do grid: main_results/binary/{splits,fold_00/h1_vqc}."""
     fold_csv, img_dir, nomes = synthetic_fold
-    fam = tmp_path / "h1_vqc"
+    results = tmp_path / "main_results"
+    (results / "binary" / "splits").mkdir(parents=True)
+    shutil.copy(fold_csv, results / "binary" / "splits" / "fold_00.csv")
+    fam = results / "binary" / "fold_00" / "h1_vqc"
     net = fam / "net_000"
     dev = torch.device("cpu")
     run_candidate(fold_csv, img_dir, CFG, net, dev, len(nomes), nomes)
@@ -62,48 +72,76 @@ def familia_treinada(synthetic_fold, tmp_path):
     (fam / "best_selection.json").write_text(json.dumps(
         {"best_config_id": "net_000", "net_dir": str(net), "cand_dir": str(net),
          "selected_by": "val_f1_macro"}))
-    return fold_csv, img_dir, nomes, fam
+    return fold_csv, img_dir, nomes, fam, results, tmp_path / "saida"
+
+
+def _retrato(pasta: Path) -> dict:
+    """Arquivo -> (tamanho, mtime) de tudo sob a pasta."""
+    return {str(f.relative_to(pasta)): (f.stat().st_size, f.stat().st_mtime_ns)
+            for f in pasta.rglob("*") if f.is_file()}
 
 
 def test_export_reproduz_o_grid(familia_treinada):
-    fold_csv, img_dir, nomes, fam = familia_treinada
-    sizes = {"test_sub": 4, "calib": 6, "val_sub": 2}
-    out = hw.export_fold(fam, fold_csv, img_dir, torch.device("cpu"), sizes, seed=11)
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    antes = _retrato(results)
+    hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
 
     for nome in hw.SETS:
-        a = hw.load_angles(fam, nome)
+        a = hw.load_angles(out, nome)
         assert a["theta"].shape[1] == 3
         assert np.all(np.abs(a["theta"]) <= np.pi / 2 + 1e-9)
-    assert set(hw.load_angles(fam, "calib")["subject"]) <= {2, 3}   # so animais de treino
-    assert set(hw.load_angles(fam, "val_sub")["subject"]) == {9}
-    assert len(hw.load_angles(fam, "test")["y"]) == 12              # teste inteiro
+    assert set(hw.load_angles(out, "calib")["subject"]) <= {2, 3}   # so animais de treino
+    assert set(hw.load_angles(out, "val_sub")["subject"]) == {9}
+    assert len(hw.load_angles(out, "test")["y"]) == 12              # teste inteiro
 
     info = json.loads((out / "export_info.json").read_text())
     assert info["sets"]["test_sub"]["n"] == 4 and "_env" in info
 
-    r = hw.check_rung0(fam)
+    r = hw.check_rung0(fam, out)
     assert r["ok"], r
-    r0 = hw.run_rung0(fam, nomes)
+    r0 = hw.run_rung0(out, nomes)
     assert r0["test"]["max_abs_prob_diff_vs_export"] < 1e-5
     pred = pd.read_csv(out / "predictions_rung0_test.csv")
     assert {"z_0", "z_1", "z_2", "prob_0", "prob_1"} <= set(pred.columns)
+    assert _retrato(results) == antes          # a pasta do treino so e lida
+
+
+def test_saida_nao_pode_ser_a_pasta_do_treino(familia_treinada):
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    with pytest.raises(ValueError):
+        hw.export_fold(fam, fam, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
 
 
 def test_rung0_acusa_divergencia(familia_treinada):
-    fold_csv, img_dir, nomes, fam = familia_treinada
-    hw.export_fold(fam, fold_csv, img_dir, torch.device("cpu"),
-                   {"test_sub": 4, "calib": 6, "val_sub": 2}, seed=11)
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
     grid = pd.read_csv(fam / "predictions_test.csv")
     grid.loc[0, "y_pred"] = 1 - grid.loc[0, "y_pred"]
     grid.to_csv(fam / "predictions_test.csv", index=False)
-    r = hw.check_rung0(fam)
+    r = hw.check_rung0(fam, out)
     assert not r["ok"] and r["classes_discordantes"] == 1
 
 
 def test_rung0b_na_familia(familia_treinada):
     pytest.importorskip("qiskit")
-    fold_csv, img_dir, nomes, fam = familia_treinada
-    hw.export_fold(fam, fold_csv, img_dir, torch.device("cpu"),
-                   {"test_sub": 4, "calib": 6, "val_sub": 2}, seed=11)
-    r = hw.check_rung0b(fam)
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
+    r = hw.check_rung0b(out)
     assert r["ok"], r
+
+
+def test_cli_grava_so_em_main_results_hardware(familia_treinada):
+    """O orquestrador inteiro: saida padrao ao lado, pasta do treino intacta."""
+    pytest.importorskip("qiskit")
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    antes = _retrato(results)
+    raiz = Path(__file__).resolve().parents[1]
+    r = subprocess.run([sys.executable, str(raiz / "run_hardware.py"), "all",
+                        "--results_dir", str(results), "--images_dir", str(img_dir),
+                        "--device", "cpu"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    saida = results.parent / "main_results_hardware" / "binary" / "fold_00" / "h1_vqc"
+    for f in ("head.npz", "angles_test.npz", "rung0_check.json", "rung0b_check.json",
+              "predictions_rung0_test_sub.csv", "export_info.json"):
+        assert (saida / f).exists(), f
+    assert _retrato(results) == antes

@@ -19,8 +19,10 @@ Uso:
     python run_hardware.py all --results_dir ../main_results --task binary \\
         --images_dir ../../_dataset/images --device cuda
 
-Sai com codigo 1 se alguma conferencia falhar. Os relatorios ficam em
-<results>/<task>/fold_XX/<familia>/hardware/.
+A pasta do treino (--results_dir) so e lida. Tudo e gravado em --out_dir
+(padrao: a irma <results_dir>_hardware, ex.: ../main_results_hardware), com a
+mesma estrutura: <out_dir>/<task>/fold_XX/<familia>/. Sai com codigo 1 se
+alguma conferencia falhar.
 """
 
 from __future__ import annotations
@@ -67,7 +69,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="H1 em hardware: exportacao e degraus 0 e 0b.")
     ap.add_argument("step", choices=["export", "rung0", "rung0b", "all"])
     ap.add_argument("--results_dir", required=True,
-                    help="pasta da execucao do run_quantum.py (a que contem <task>/)")
+                    help="pasta da execucao do run_quantum.py (a que contem <task>/); so lida")
+    ap.add_argument("--out_dir", default=None,
+                    help="onde gravar (padrao: <results_dir>_hardware, ao lado dela)")
     ap.add_argument("--task", default=None, help="padrao: o da configuracao")
     ap.add_argument("--family", default=None, help="padrao: o da configuracao")
     ap.add_argument("--images_dir", default=None, help="obrigatorio no export")
@@ -82,7 +86,15 @@ def main() -> int:
     task = args.task or cfg["task"]
     family = args.family or cfg["family"]
     class_names = class_names_for(task)
-    task_dir = Path(args.results_dir) / task
+    results = Path(args.results_dir).resolve()
+    out_root = (Path(args.out_dir) if args.out_dir
+                else results.parent / f"{results.name}_hardware").resolve()
+    if out_root == results or results in out_root.parents:
+        print(f"[ERRO] --out_dir ({out_root}) nao pode ficar dentro de --results_dir",
+              file=sys.stderr)
+        return 1
+    print(f"lendo de   {results}\ngravando em {out_root}")
+    task_dir = results / task
     folds = fold_dirs(task_dir, family, args.only_folds)
     if not folds:
         print(f"[ERRO] nenhuma dobra de {family} com vencedor em {task_dir}", file=sys.stderr)
@@ -96,30 +108,31 @@ def main() -> int:
 
     falhas = []
     for i, fold_csv, fam in folds:
-        print(f"\n=== {task} fold_{i:02d}  {fam}")
+        out = out_root / task / fam.parent.name / family
+        print(f"\n=== {task} fold_{i:02d}  {fam}  ->  {out}")
         if "export" in etapas:
-            ja = (hw.hardware_dir(fam) / "angles_test.npz").exists()
+            ja = (out / "angles_test.npz").exists()
             if ja and not args.force:
                 print("  export: ja existe (use --force para refazer)")
             else:
                 print(f"  export em {device}")
-                hw.export_fold(fam, fold_csv, args.images_dir, device,
+                hw.export_fold(fam, out, fold_csv, args.images_dir, device,
                                cfg["subset_sizes"], int(cfg["subset_seed"]),
                                batch_size=int(cfg.get("export_batch_size", 32)),
                                num_workers=args.num_workers)
-            r = hw.check_rung0(fam, float(cfg["rung0_prob_tol"]))
+            r = hw.check_rung0(fam, out, float(cfg["rung0_prob_tol"]))
             print(f"  degrau 0 (export x grid): {'OK' if r['ok'] else 'FALHOU'}  "
                   f"{r['n_export']} quadros, {r['classes_discordantes']} classes diferentes, "
                   f"max |dp| = {r['max_abs_prob_diff']:.2e}, nao pareados = {r['nao_pareados']}")
             if not r["ok"]:
                 falhas.append(f"fold_{i:02d} degrau 0")
         if "rung0" in etapas:
-            r = hw.run_rung0(fam, class_names)
+            r = hw.run_rung0(out, class_names)
             for conj, v in r.items():
                 print(f"  degrau 0 {conj:<8}: f1_macro = {v['f1_macro']:.4f}  "
                       f"(max |dp| vs export = {v['max_abs_prob_diff_vs_export']:.2e})")
         if "rung0b" in etapas:
-            r = hw.check_rung0b(fam, "test_sub", float(cfg["rung0b_z_tol"]))
+            r = hw.check_rung0b(out, "test_sub", float(cfg["rung0b_z_tol"]))
             print(f"  degrau 0b (PennyLane x Qiskit): {'OK' if r['ok'] else 'FALHOU'}  "
                   f"max |dZ| = {r['max_abs_z_diff']:.2e}, "
                   f"{r['classes_discordantes']} classes diferentes em {r['n']}")

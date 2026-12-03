@@ -2,14 +2,15 @@
 # Exportacao dos angulos e degraus 0 e 0b no servidor, com nohup.
 #
 # Roda na CPU e com prioridade baixa (nice 19), para nao atrapalhar um treino
-# que esteja usando a GPU. Le os resultados do run_quantum.py ja concluidos e
-# grava so em <RESULTS>/<tarefa>/fold_XX/<familia>/hardware/; nada do treino e
-# alterado, e a agregacao do run_quantum.py ignora essa pasta.
+# que esteja usando a GPU. Le os resultados do run_quantum.py ja concluidos
+# (RESULTS, so leitura) e grava tudo em OUT, com a mesma estrutura:
+# OUT/<tarefa>/fold_XX/<familia>/. Log, pid e temporarios tambem ficam em OUT,
+# entao nada e escrito na pasta do treino.
 #
 # Uso, a partir da raiz deste repositorio:
 #
 #     PYTHON=~/hwenv/bin/python nohup bash scripts/run_hardware_server.sh > /dev/null 2>&1 &
-#     tail -f ../main_results/run_hardware.log
+#     tail -f ../main_results_hardware/run_hardware.log
 #
 # Use um ambiente Python SEPARADO do treino (PYTHON=...): instalar o Qiskit no
 # ambiente do treino pode trocar versoes de numpy/scipy no meio de uma
@@ -29,6 +30,7 @@
 # Variaveis (todas opcionais):
 #   PYTHON         interpretador                     (padrao: python)
 #   RESULTS        pasta da execucao do run_quantum  (padrao: Bernini/Quantum/main_results)
+#   OUT            onde gravar                       (padrao: Bernini/Quantum/main_results_hardware)
 #   DATASET        pasta dos dados                   (padrao: Bernini/_dataset)
 #   CLASSICAL_CODE repositorio classico              (padrao: Bernini/Classical/classicalCodeRats)
 #   STEP           export | rung0 | rung0b | all     (padrao: all)
@@ -44,6 +46,7 @@ BERNINI="$(dirname "$QUANTUM")"
 
 PYTHON="${PYTHON:-python}"
 RESULTS="${RESULTS:-$QUANTUM/main_results}"
+OUT="${OUT:-$QUANTUM/main_results_hardware}"
 DATASET="${DATASET:-$BERNINI/_dataset}"
 if [ -z "${CLASSICAL_CODE:-}" ]; then
     CLASSICAL_CODE="$BERNINI/Classical/classicalCodeRats"
@@ -60,18 +63,20 @@ export OMP_NUM_THREADS="$THREADS" MKL_NUM_THREADS="$THREADS"
 
 # Temporarios fora do /tmp, como no run_server.sh: no servidor o /tmp fica na
 # particao raiz, pequena e dividida com o sistema (ja encheu no meio do H1).
-export TMPDIR="${TMPDIR_RUN:-$RESULTS/tmp_hardware}"
+mkdir -p "$OUT"
+export TMPDIR="${TMPDIR_RUN:-$OUT/tmp}"
 mkdir -p "$TMPDIR"
 
-LOG="$RESULTS/run_hardware.log"
+LOG="$OUT/run_hardware.log"
 exec >>"$LOG" 2>&1
-echo $$ > "$RESULTS/run_hardware.pid"
+echo $$ > "$OUT/run_hardware.pid"
 
 echo "======================================================================"
 echo "inicio    $(date '+%F %T')   commit $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo '?')"
 echo "classico  $CLASSICAL_CODE  (commit $(git -C "$CLASSICAL_CODE" rev-parse --short HEAD 2>/dev/null || echo '?'))"
 echo "dados     $DATASET/images"
-echo "saida     $RESULTS"
+echo "leitura   $RESULTS  (so leitura)"
+echo "saida     $OUT"
 echo "python    $(command -v "$PYTHON")"
 echo "etapa     $STEP   device: $DEVICE   threads: $THREADS   extra: ${EXTRA_ARGS:-nenhum}"
 echo "======================================================================"
@@ -88,7 +93,7 @@ fi
 cd "$REPO" || exit 1
 # shellcheck disable=SC2086
 nice -n 19 "$PYTHON" run_hardware.py "$STEP" --results_dir "$RESULTS" \
-    --images_dir "$DATASET/images" --device "$DEVICE" $EXTRA_ARGS
+    --out_dir "$OUT" --images_dir "$DATASET/images" --device "$DEVICE" $EXTRA_ARGS
 status=$?
 
 echo
@@ -97,8 +102,8 @@ echo "fim     $(date '+%F %T')   codigo de saida $status"
 if [ $status -eq 0 ]; then
     echo "todas as conferencias passaram"
 else
-    echo "houve falha: veja acima e os *_check.json em $RESULTS/binary/fold_*/h1_vqc/hardware/"
+    echo "houve falha: veja acima e os *_check.json em $OUT/binary/fold_*/h1_vqc/"
 fi
 echo "======================================================================"
-rm -f "$RESULTS/run_hardware.pid"
+rm -f "$OUT/run_hardware.pid"
 exit $status

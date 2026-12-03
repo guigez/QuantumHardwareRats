@@ -252,6 +252,9 @@ estimador e o circuito transpilado.
 
 ### Exportação e degraus 0 e 0b
 
+A pasta do treino (`main_results`) só é lida. Tudo é gravado numa pasta irmã,
+`main_results_hardware`, com a mesma estrutura (`--out_dir` escolhe outra).
+
 Depois do grid binário, na máquina que tiver as imagens e os resultados
 (GPU ou CPU):
 
@@ -271,8 +274,10 @@ TMPDIR=~/pip_tmp ~/hwenv/bin/pip install torch torchvision --index-url https://d
 TMPDIR=~/pip_tmp ~/hwenv/bin/pip install -r requirements.txt -r requirements-hardware.txt
 TMPDIR=~/pip_tmp ~/hwenv/bin/python -m pytest tests -q
 PYTHON=~/hwenv/bin/python nohup bash scripts/run_hardware_server.sh > /dev/null 2>&1 &
-tail -f ../main_results/run_hardware.log
+tail -f ../main_results_hardware/run_hardware.log
 ```
+
+O log, o pid e os temporários também ficam em `main_results_hardware`.
 
 O `TMPDIR` fora do `/tmp` é porque, no servidor, o `/tmp` fica na partição raiz,
 pequena e dividida com o sistema; o pip descompacta o torch lá. Se o commit do
@@ -280,7 +285,7 @@ clássico no servidor não for o do treino, não faça checkout nele (o treino e
 andamento importa de lá): clone uma segunda cópia no commit certo e aponte
 `CLASSICAL_CODE` para ela.
 
-Por dobra, em `binary/fold_XX/h1_vqc/hardware/`:
+Por dobra, em `main_results_hardware/binary/fold_XX/h1_vqc/`:
 
 | arquivo | conteúdo |
 |---|---|
@@ -296,7 +301,7 @@ refeita se já existir (`--force` refaz).
 
 Saídas dos degraus seguintes, no mesmo lugar: um CSV de ⟨Z⟩ e de predições por
 braço, o log do SPSA, os `job_id` e as propriedades do backend. A tabela final
-de braços por animal vai em `binary/_tabelas/hardware_by_subject.csv`.
+de braços por animal vai em `main_results_hardware/binary/_tabelas/hardware_by_subject.csv`.
 
 ## Riscos
 
