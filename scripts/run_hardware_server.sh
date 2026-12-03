@@ -13,7 +13,18 @@
 #
 # Use um ambiente Python SEPARADO do treino (PYTHON=...): instalar o Qiskit no
 # ambiente do treino pode trocar versoes de numpy/scipy no meio de uma
-# execucao em andamento.
+# execucao em andamento. Instale-o com TMPDIR fora do /tmp (o pip descompacta
+# o torch la):
+#
+#     mkdir -p ~/pip_tmp
+#     TMPDIR=~/pip_tmp python3 -m venv ~/hwenv
+#     TMPDIR=~/pip_tmp ~/hwenv/bin/pip install torch torchvision \
+#         --index-url https://download.pytorch.org/whl/cpu
+#     TMPDIR=~/pip_tmp ~/hwenv/bin/pip install -r requirements.txt -r requirements-hardware.txt
+#
+# Se o commit do classico no servidor for outro que o do treino, NAO faca
+# checkout nele (o treino em andamento importa de la): clone uma segunda copia
+# no commit certo e aponte CLASSICAL_CODE para ela.
 #
 # Variaveis (todas opcionais):
 #   PYTHON         interpretador                     (padrao: python)
@@ -46,6 +57,11 @@ EXTRA_ARGS="${EXTRA_ARGS:-}"
 
 # Limita as threads: o padrao do torch na CPU e usar todos os nucleos.
 export OMP_NUM_THREADS="$THREADS" MKL_NUM_THREADS="$THREADS"
+
+# Temporarios fora do /tmp, como no run_server.sh: no servidor o /tmp fica na
+# particao raiz, pequena e dividida com o sistema (ja encheu no meio do H1).
+export TMPDIR="${TMPDIR_RUN:-$RESULTS/tmp_hardware}"
+mkdir -p "$TMPDIR"
 
 LOG="$RESULTS/run_hardware.log"
 exec >>"$LOG" 2>&1

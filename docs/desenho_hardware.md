@@ -265,12 +265,20 @@ No servidor, com nohup, na CPU e com prioridade baixa (não atrapalha um
 treino na GPU), num ambiente Python separado do treino:
 
 ```bash
-python3 -m venv ~/hwenv
-~/hwenv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-~/hwenv/bin/pip install -r requirements.txt -r requirements-hardware.txt
+mkdir -p ~/pip_tmp
+TMPDIR=~/pip_tmp python3 -m venv ~/hwenv
+TMPDIR=~/pip_tmp ~/hwenv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+TMPDIR=~/pip_tmp ~/hwenv/bin/pip install -r requirements.txt -r requirements-hardware.txt
+TMPDIR=~/pip_tmp ~/hwenv/bin/python -m pytest tests -q
 PYTHON=~/hwenv/bin/python nohup bash scripts/run_hardware_server.sh > /dev/null 2>&1 &
 tail -f ../main_results/run_hardware.log
 ```
+
+O `TMPDIR` fora do `/tmp` é porque, no servidor, o `/tmp` fica na partição raiz,
+pequena e dividida com o sistema; o pip descompacta o torch lá. Se o commit do
+clássico no servidor não for o do treino, não faça checkout nele (o treino em
+andamento importa de lá): clone uma segunda cópia no commit certo e aponte
+`CLASSICAL_CODE` para ela.
 
 Por dobra, em `binary/fold_XX/h1_vqc/hardware/`:
 
