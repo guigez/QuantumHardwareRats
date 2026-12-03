@@ -147,6 +147,12 @@ def main() -> int:
             print("Nada enviado. Para gastar tempo de QPU, repita com --confirm-qpu.")
             return 0
         rt_backend, rt_service = hw.runtime_backend(backend)
+        if rt_service is None and rt_backend.num_qubits > hw.LOCAL_MAX_QUBITS:
+            print(f"[ERRO] {backend} tem {rt_backend.num_qubits} qubits: o modo local do Runtime "
+                  f"simula o chip inteiro e nao cabe na memoria (limite {hw.LOCAL_MAX_QUBITS}). "
+                  "O degrau 2 ja e a simulacao com ruido desse backend; siga para o piloto na QPU.",
+                  file=sys.stderr)
+            return 1
     if "rung2" in etapas and not backend:
         if args.step == "rung2":
             print("[ERRO] o degrau 2 precisa de --backend (ou rung2.backend na configuracao)",

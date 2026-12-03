@@ -826,6 +826,10 @@ def run_rung2(out_dir, class_names: list[str], backend_dir, backend_name: str,
 # ==========================================================================
 # Degrau 3: QPU real (EstimatorV2 do Runtime), em jobs avulsos
 # ==========================================================================
+# Acima disso o modo local do Runtime (que simula o chip inteiro) nao cabe na memoria.
+LOCAL_MAX_QUBITS = 27
+
+
 def runtime_backend(name: str):
     """(backend, service). `fake_<nome>` roda no modo local do Runtime (Aer, sem
     custo, service None); os outros usam a conta salva e gastam tempo de QPU."""
@@ -894,6 +898,14 @@ def run_rung3(out_dir, class_names: list[str], backend, service, tag: str,
     from qiskit_ibm_runtime import EstimatorV2
 
     out = Path(out_dir)
+    if service is None and getattr(backend, "num_qubits", 0) > LOCAL_MAX_QUBITS:
+        # O modo local do Runtime simula TODOS os qubits do backend (nao corta
+        # os ociosos, como o Aer do degrau 2): 133 qubits nao cabem na memoria.
+        raise ValueError(
+            f"ensaio local do degrau 3 impossivel em {tag} ({backend.num_qubits} qubits): o modo "
+            f"local do Runtime simula o chip inteiro. Use um backend falso de ate "
+            f"{LOCAL_MAX_QUBITS} qubits, ou pule o ensaio: o degrau 2 ja e a simulacao com ruido "
+            "desse backend, e os testes cobrem o caminho do degrau 3.")
     head = Head.load(out / "head.npz")
     caminho = out / f"transpiled_{tag}.qpy"
     if not caminho.exists():

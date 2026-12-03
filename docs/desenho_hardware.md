@@ -221,8 +221,13 @@ Implementação, pensada para o Open Plan (sem sessão, ~10 min de QPU por mês)
 - **Piloto.** `--pilot` roda 100 quadros do `test_sub` da primeira dobra, com
   resiliência 0, e extrapola o tempo de QPU cobrado para o degrau 3 completo
   (2 níveis × 400 quadros × 4 dobras = 3.200 circuitos).
-- **Ensaio sem custo.** Com `--backend fake_<nome>`, o mesmo código roda no
-  modo local do Runtime (Aer), sem conta e sem confirmação.
+- **Ensaio sem custo, só em chip pequeno.** Com `--backend fake_<nome>`, o
+  mesmo código roda no modo local do Runtime (Aer), sem conta e sem
+  confirmação. Mas o modo local simula o chip inteiro, sem cortar os qubits
+  ociosos (o Aer do degrau 2 corta), então só funciona em backends falsos de
+  até 27 qubits; o `fake_torino` (133) é recusado antes de enviar. Para os
+  chips grandes, o degrau 2 já é a simulação com ruído, e os testes cobrem o
+  caminho do degrau 3 com o `fake_manila`.
 - Por execução ficam o F1, as trocas contra o degrau 0, o encolhimento dos
   ⟨Z⟩, os segundos de QPU, as métricas do job e as propriedades do backend.
 

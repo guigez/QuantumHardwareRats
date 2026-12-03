@@ -393,3 +393,12 @@ def test_cli_rung3_sem_confirmacao_nao_envia(familia_treinada):
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "degrau 3 r0 test_sub" in r.stdout and "degrau 3 r1 test_sub" in r.stdout
+
+
+def test_rung3_local_recusa_backend_grande(tmp_path):
+    """O modo local do Runtime simula o chip inteiro: falha antes de enviar."""
+    pytest.importorskip("qiskit_ibm_runtime")
+    be = hw.get_backend("fake_torino")
+    with pytest.raises(ValueError, match="modo local"):
+        hw.run_rung3(tmp_path, ["a", "b"], be, None, "fake_torino")
+    assert not list(tmp_path.iterdir())
