@@ -1,5 +1,15 @@
 # Rede híbrida quântico-clássica para termografia de ratos em esteira
 
+> **QuantumHardwareRats.** Este repositório é uma cópia do
+> [QuantumCodeRats](https://github.com/guigez/QuantumCodeRats) para o
+> experimento em hardware quântico real: o H1 vencedor do cenário binário,
+> treinado no simulador, levado a ruído simulado, a uma QPU e a um
+> fine-tuning no próprio hardware. Desenho e uso em
+> [docs/desenho_hardware.md](docs/desenho_hardware.md); código em
+> `run_hardware.py` e `src/hybrid_hardware.py`. Nada no caminho do treino foi
+> alterado: o restante deste README descreve o pipeline original, que segue
+> valendo. Correções do original entram com `git pull upstream main`.
+
 Extensão híbrida (PennyLane + PyTorch) do pipeline clássico
 [classicalCodeRats](https://github.com/guigez/classicalCodeRats). A pergunta
 é se uma cabeça com circuito variacional **generaliza melhor para um animal

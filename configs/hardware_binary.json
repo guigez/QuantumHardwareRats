@@ -1,0 +1,10 @@
+{
+  "task": "binary",
+  "family": "h1_vqc",
+  "subset_sizes": {"test_sub": 400, "calib": 512, "val_sub": 200},
+  "subset_seed": 2026,
+  "export_batch_size": 32,
+  "rung0_prob_tol": 1e-4,
+  "rung0b_z_tol": 1e-6,
+  "_nota": "Exportacao e degraus 0 e 0b (docs/desenho_hardware.md). Subconjuntos estratificados por classe, uma semente por conjunto (subset_seed + posicao). test_sub sai do animal de teste, calib dos animais de treino, val_sub do animal de validacao. Tolerancias: rung0 compara as probabilidades da exportacao com o predictions_test.csv do grid; rung0b compara os <Z_i> do PennyLane com os do Qiskit."
+}

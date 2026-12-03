@@ -1,7 +1,7 @@
 # Desenho: o H1 em hardware quântico real
 
-Proposta de extensão, ainda sem código. O treino do grid continua como está
-(simulador ideal). Este experimento começa depois dele, sobre o H1 vencedor
+Exportação e degraus 0 e 0b implementados (seção Código); degraus 1 a 4 a
+fazer. O treino do grid continua como está (simulador ideal). Este experimento começa depois dele, sobre o H1 vencedor
 de cada dobra do cenário binário.
 
 ## Perguntas
@@ -23,13 +23,13 @@ sobrevive.
 |---|---|---|
 | cenário | `binary` | referência clássica forte e estável (F1 0,88 ± 0,05 na cabeça linear); 2 classes toleram melhor o encolhimento dos ⟨Z⟩ |
 | modelo | H1 (`h1_vqc`), vencedor de cada dobra, treino com `--seed 42` | é o `model.pt` que sobra no grid |
-| modelo extra | o melhor H1 com `n_qubits = 4` no `grid_summary.csv`, se o vencedor for maior | circuito raso, quase sem SWAP; mostra o efeito do tamanho |
+| modelo extra (opcional, fora por enquanto) | o melhor H1 com `n_qubits = 4` no `grid_summary.csv`, se o vencedor for maior | circuito raso, quase sem SWAP; mostra o efeito do tamanho |
 | dobras | as 4 (teste nos animais 1, 9, 10 e 11) nos degraus 0 a 3; o degrau 4 primeiro em uma | o degrau 4 é o mais caro |
 | H2, H3 | fora | o H2 é mais profundo; o H3 é pulado no binário |
 
-O `hybrid_grid.py` apaga o `model.pt` dos candidatos que perderam. Para ter o
-modelo extra, rode o grid binário com a opção que os mantém, ou retreine só
-aquele candidato.
+O `hybrid_grid.py` apaga o `model.pt` dos candidatos que perderam. Se o
+modelo extra entrar, ele precisa ser retreinado, de preferência no servidor do
+grid; treinado em outra máquina, é outro modelo e tem de ser declarado assim.
 
 ## Ideia central: o hardware só vê ângulos
 
@@ -74,10 +74,11 @@ dobra, um **subconjunto fixo**, estratificado por classe:
 
 - Os degraus 0 a 2 são reportados no teste inteiro **e** no `test_sub`. Todas
   as comparações entre degraus são pareadas sobre o `test_sub`.
-- Os quadros são sorteados espalhados no tempo, não em blocos, porque quadros
-  vizinhos são quase iguais. Mesmo assim, o intervalo de confiança por
-  bootstrap sobre quadros é otimista: a unidade independente continua sendo o
-  animal, como no resto do projeto.
+- Os nomes de arquivo não trazem ordem temporal, então o sorteio é uniforme
+  dentro de cada classe, com uma semente por conjunto (`subset_seed` na
+  configuração). Quadros vizinhos são quase iguais, e o intervalo de confiança
+  por bootstrap sobre quadros é otimista: a unidade independente continua
+  sendo o animal, como no resto do projeto.
 - O `test_sub` só é avaliado no degrau 4 no fim, uma vez, como no grid.
 
 ## Os degraus
@@ -92,10 +93,10 @@ erro.
 
 ### Degrau 0b: tradução para Qiskit
 
-O hardware IBM recebe um circuito Qiskit. Escreva o mesmo circuito à mão
+O hardware IBM recebe um circuito Qiskit. O mesmo circuito é escrito à mão
 (AngleEmbedding RY; StronglyEntanglingLayers com `Rot(φ,θ,ω) = RZ(ω)·RY(θ)·RZ(φ)`
 e CNOTs de alcance `r = (l mod (n−1)) + 1` na camada l; BasicEntanglerLayers
-com RY e anel de CNOTs), ou converta com o plugin `pennylane-qiskit`.
+com RY e anel de CNOTs).
 
 **Verificação obrigatória:** no Aer em vetor de estado, os ⟨Z_i⟩ têm de bater
 com o degrau 0 até ~1e-6 em todas as imagens do `test_sub`. Isso garante que
@@ -233,22 +234,61 @@ Os degraus 0 a 2 e o 4d rodam localmente e não custam tempo de QPU.
 7. Degrau 4 na dobra com maior perda no degrau 3; nas outras se o orçamento
    permitir.
 
-## Código previsto
+## Código
 
-| arquivo | papel |
+| arquivo | papel | situação |
+|---|---|---|
+| `src/hybrid_hardware.py` | exportação dos ângulos, degraus 0 e 0b, circuito em Qiskit, ⟨Z⟩ por um Estimator V2 | pronto |
+| `run_hardware.py` | orquestrador: `export`, `rung0`, `rung0b`, `all` | pronto |
+| `scripts/run_hardware_server.sh` | o mesmo no servidor, com nohup, CPU e nice 19 | pronto |
+| `configs/hardware_binary.json` | tamanhos e semente dos subconjuntos, tolerâncias | pronto |
+| `tests/test_hardware.py` | tradução Qiskit × PennyLane, exportação contra o grid, sem QPU | pronto |
+| degraus 1 a 4 | shots, Aer com ruído, QPU, SPSA retomável | a fazer |
+
+A tradução para Qiskit é escrita à mão (sem o plugin `pennylane-qiskit`) e
+conferida pelo degrau 0b. O ⟨Z⟩ sai sempre de um Estimator V2: o
+`StatevectorEstimator` no 0b, e depois o do Aer e o da IBM, trocando só o
+estimador e o circuito transpilado.
+
+### Exportação e degraus 0 e 0b
+
+Depois do grid binário, na máquina que tiver as imagens e os resultados
+(GPU ou CPU):
+
+```bash
+pip install -r requirements.txt -r requirements-hardware.txt
+python run_hardware.py all --results_dir ../main_results \
+    --images_dir ../../_dataset/images --device cuda
+```
+
+No servidor, com nohup, na CPU e com prioridade baixa (não atrapalha um
+treino na GPU), num ambiente Python separado do treino:
+
+```bash
+python3 -m venv ~/hwenv
+~/hwenv/bin/pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+~/hwenv/bin/pip install -r requirements.txt -r requirements-hardware.txt
+PYTHON=~/hwenv/bin/python nohup bash scripts/run_hardware_server.sh > /dev/null 2>&1 &
+tail -f ../main_results/run_hardware.log
+```
+
+Por dobra, em `binary/fold_XX/h1_vqc/hardware/`:
+
+| arquivo | conteúdo |
 |---|---|
-| `src/hybrid_hardware.py` | exportação dos ângulos, circuito em Qiskit, avaliação de ⟨Z⟩ em cada degrau, SPSA |
-| `run_hardware.py` | orquestrador: `export`, `rung --level 0..3`, `finetune`, `aggregate` |
-| `configs/hardware_binary.json` | backend, shots, tamanhos dos conjuntos, hiperparâmetros do SPSA, sementes do sorteio |
-| `tests/test_hardware.py` | degrau 0b em Aer e um passo de SPSA em simulador, sem QPU |
+| `head.npz` | pesos do circuito e da saída, e a arquitetura |
+| `angles_<conjunto>.npz` | θ, rótulo, sujeito, arquivo e as probabilidades da exportação |
+| `export_info.json` | máquina, dispositivo, versões, commits, sorteio |
+| `rung0_check.json` | exportação × `predictions_test.csv` do grid |
+| `predictions_rung0_*.csv`, `metrics_rung0_*.csv` | degrau 0 no teste e no `test_sub` |
+| `rung0b_check.json` | PennyLane × Qiskit |
 
-Saídas em `<resultados>/binary/fold_XX/h1_vqc/hardware/`: os ângulos, um CSV
-de ⟨Z⟩ e de predições por braço, o log do SPSA, os `job_id` e as propriedades
-do backend. A tabela final de braços por animal vai em
-`binary/_tabelas/hardware_by_subject.csv`.
+O comando sai com código 1 se o degrau 0 ou o 0b falhar. A exportação não é
+refeita se já existir (`--force` refaz).
 
-Dependências novas: `qiskit`, `qiskit-aer`, `qiskit-ibm-runtime` (e
-`pennylane-qiskit`, se a tradução for pelo plugin).
+Saídas dos degraus seguintes, no mesmo lugar: um CSV de ⟨Z⟩ e de predições por
+braço, o log do SPSA, os `job_id` e as propriedades do backend. A tabela final
+de braços por animal vai em `binary/_tabelas/hardware_by_subject.csv`.
 
 ## Riscos
 

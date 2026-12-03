@@ -1,0 +1,7 @@
+# Dependencias do experimento em hardware, alem de requirements.txt.
+# O servidor de treino nao precisa delas.
+#     pip install -r requirements.txt -r requirements-hardware.txt
+qiskit>=1.2
+# Degraus seguintes (ruido simulado e QPU); nao usados no 0 e no 0b:
+qiskit-aer>=0.15
+qiskit-ibm-runtime>=0.30

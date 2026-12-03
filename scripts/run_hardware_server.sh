@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Exportacao dos angulos e degraus 0 e 0b no servidor, com nohup.
+#
+# Roda na CPU e com prioridade baixa (nice 19), para nao atrapalhar um treino
+# que esteja usando a GPU. Le os resultados do run_quantum.py ja concluidos e
+# grava so em <RESULTS>/<tarefa>/fold_XX/<familia>/hardware/; nada do treino e
+# alterado, e a agregacao do run_quantum.py ignora essa pasta.
+#
+# Uso, a partir da raiz deste repositorio:
+#
+#     PYTHON=~/hwenv/bin/python nohup bash scripts/run_hardware_server.sh > /dev/null 2>&1 &
+#     tail -f ../main_results/run_hardware.log
+#
+# Use um ambiente Python SEPARADO do treino (PYTHON=...): instalar o Qiskit no
+# ambiente do treino pode trocar versoes de numpy/scipy no meio de uma
+# execucao em andamento.
+#
+# Variaveis (todas opcionais):
+#   PYTHON         interpretador                     (padrao: python)
+#   RESULTS        pasta da execucao do run_quantum  (padrao: Bernini/Quantum/main_results)
+#   DATASET        pasta dos dados                   (padrao: Bernini/_dataset)
+#   CLASSICAL_CODE repositorio classico              (padrao: Bernini/Classical/classicalCodeRats)
+#   STEP           export | rung0 | rung0b | all     (padrao: all)
+#   DEVICE         cpu | cuda | auto                 (padrao: cpu)
+#   THREADS        threads da CPU para o torch       (padrao: 4)
+#   EXTRA_ARGS     argumentos a mais (ex.: "--only-folds 0" ou "--force")
+
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+QUANTUM="$(dirname "$REPO")"
+BERNINI="$(dirname "$QUANTUM")"
+
+PYTHON="${PYTHON:-python}"
+RESULTS="${RESULTS:-$QUANTUM/main_results}"
+DATASET="${DATASET:-$BERNINI/_dataset}"
+if [ -z "${CLASSICAL_CODE:-}" ]; then
+    CLASSICAL_CODE="$BERNINI/Classical/classicalCodeRats"
+    [ -d "$CLASSICAL_CODE" ] || CLASSICAL_CODE="$BERNINI/Classical/ClassicalCodeRats"
+fi
+export CLASSICAL_CODE
+STEP="${STEP:-all}"
+DEVICE="${DEVICE:-cpu}"
+THREADS="${THREADS:-4}"
+EXTRA_ARGS="${EXTRA_ARGS:-}"
+
+# Limita as threads: o padrao do torch na CPU e usar todos os nucleos.
+export OMP_NUM_THREADS="$THREADS" MKL_NUM_THREADS="$THREADS"
+
+LOG="$RESULTS/run_hardware.log"
+exec >>"$LOG" 2>&1
+echo $$ > "$RESULTS/run_hardware.pid"
+
+echo "======================================================================"
+echo "inicio    $(date '+%F %T')   commit $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo '?')"
+echo "classico  $CLASSICAL_CODE  (commit $(git -C "$CLASSICAL_CODE" rev-parse --short HEAD 2>/dev/null || echo '?'))"
+echo "dados     $DATASET/images"
+echo "saida     $RESULTS"
+echo "python    $(command -v "$PYTHON")"
+echo "etapa     $STEP   device: $DEVICE   threads: $THREADS   extra: ${EXTRA_ARGS:-nenhum}"
+echo "======================================================================"
+
+if [ ! -d "$RESULTS/binary" ]; then echo "ERRO: $RESULTS/binary nao existe"; exit 1; fi
+if [ ! -d "$DATASET/images" ]; then echo "ERRO: $DATASET/images nao existe"; exit 1; fi
+if [ ! -d "$CLASSICAL_CODE/src" ]; then echo "ERRO: $CLASSICAL_CODE/src nao existe"; exit 1; fi
+if ! "$PYTHON" -c "import torch, torchvision, sklearn, pennylane, shap, matplotlib, qiskit"; then
+    echo "ERRO: dependencias ausentes em $(command -v "$PYTHON"); rode"
+    echo "      pip install -r requirements.txt -r requirements-hardware.txt"
+    exit 1
+fi
+
+cd "$REPO" || exit 1
+# shellcheck disable=SC2086
+nice -n 19 "$PYTHON" run_hardware.py "$STEP" --results_dir "$RESULTS" \
+    --images_dir "$DATASET/images" --device "$DEVICE" $EXTRA_ARGS
+status=$?
+
+echo
+echo "======================================================================"
+echo "fim     $(date '+%F %T')   codigo de saida $status"
+if [ $status -eq 0 ]; then
+    echo "todas as conferencias passaram"
+else
+    echo "houve falha: veja acima e os *_check.json em $RESULTS/binary/fold_*/h1_vqc/hardware/"
+fi
+echo "======================================================================"
+rm -f "$RESULTS/run_hardware.pid"
+exit $status
