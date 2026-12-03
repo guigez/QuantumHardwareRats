@@ -69,16 +69,30 @@ dobra, um **subconjunto fixo**, estratificado por classe:
 | conjunto | de onde | tamanho por dobra | usado em |
 |---|---|---|---|
 | `test_sub` | animal de teste | 400 (200 por classe) | degraus 0 a 4, sempre os mesmos quadros |
-| `calib` | animais de treino | 512 (256 por classe) | degrau 4 (ajuste) |
+| `calib` | animais de treino | 512 (256 por classe), dividido igualmente entre os animais | degrau 4 (ajuste) |
 | `val_sub` | animal de validação | 200 (100 por classe) | degrau 4 (escolha do passo de parada) |
 
 - Os degraus 0 a 2 são reportados no teste inteiro **e** no `test_sub`. Todas
   as comparações entre degraus são pareadas sobre o `test_sub`.
 - Os nomes de arquivo não trazem ordem temporal, então o sorteio é uniforme
-  dentro de cada classe, com uma semente por conjunto (`subset_seed` na
+  dentro de cada estrato, com uma semente por conjunto (`subset_seed` na
   configuração). Quadros vizinhos são quase iguais, e o intervalo de confiança
   por bootstrap sobre quadros é otimista: a unidade independente continua
   sendo o animal, como no resto do projeto.
+- O `calib` é estratificado por **animal e classe**: a cota de cada classe é
+  dividida igualmente entre os animais de treino, e a sobra de um animal com
+  poucos quadros vai para os outros. Sem isso, o fine-tuning se adaptaria ao
+  animal com mais quadros, e a pergunta é generalizar para um animal novo. A
+  contagem por animal e classe fica no `export_info.json`.
+- O `test_sub` e o `val_sub` ficam balanceados por classe: o F1 macro pesa as
+  duas classes igualmente e precisa de uma estimativa estável de cada uma. O
+  animal de teste não é balanceado, então as métricas do `test_sub` são
+  gravadas também **reponderadas** para a proporção real das classes no
+  animal (peso por quadro = proporção real / proporção sorteada, coluna
+  `peso` nas predições, `metrics_*_test_sub_reweighted.csv`). A versão
+  balanceada serve à comparação entre degraus; a reponderada estima o F1 do
+  teste inteiro e conversa com o artigo 1, sem circuito a mais. A revocação
+  por classe não muda com a reponderação; a precisão e o F1 mudam.
 - O `test_sub` só é avaliado no degrau 4 no fim, uma vez, como no grid.
 
 ## Os degraus

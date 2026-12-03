@@ -54,7 +54,36 @@ def test_sorteio_estratificado_e_reprodutivel():
     np.testing.assert_array_equal(a, hw.stratified_indices(y, 20, seed=3))
 
 
-SIZES = {"test_sub": 4, "calib": 6, "val_sub": 2}
+def test_sorteio_por_animal_divide_a_cota_e_redistribui():
+    # Classe 0: animal 1 tem 100 quadros, 2 tem 100, 3 so tem 4.
+    # Classe 1: 50 em cada animal.
+    y = np.array([0] * 204 + [1] * 150)
+    g = np.array([1] * 100 + [2] * 100 + [3] * 4 + [1] * 50 + [2] * 50 + [3] * 50)
+    a = hw.stratified_indices(y, 60, seed=5, groups=g)
+    assert len(set(a)) == len(a) == 60
+    conta = {(int(s), int(c)): int(((g[a] == s) & (y[a] == c)).sum())
+             for s in (1, 2, 3) for c in (0, 1)}
+    assert conta[(3, 0)] == 4                                 # animal pequeno entra inteiro
+    assert conta[(1, 0)] + conta[(2, 0)] == 26                # a sobra vai para os outros
+    assert abs(conta[(1, 0)] - conta[(2, 0)]) <= 1
+    assert [conta[(s, 1)] for s in (1, 2, 3)] == [10, 10, 10]
+    np.testing.assert_array_equal(a, hw.stratified_indices(y, 60, seed=5, groups=g))
+
+
+def test_reponderacao_recupera_a_proporcao_real():
+    # Teste inteiro: 90% classe 0. Subconjunto balanceado: 10 + 10.
+    y_ref = np.array([0] * 90 + [1] * 10); s_ref = np.ones(100, int)
+    y = np.array([0] * 10 + [1] * 10); s = np.ones(20, int)
+    w = hw.reweighting(y, s, y_ref, s_ref)
+    np.testing.assert_allclose(w[:10].sum() / w.sum(), 0.9)
+    # Acerta toda a classe 0 e erra toda a classe 1: acuracia real = 0,9.
+    y_pred = np.zeros(20, int)
+    m = hw.reweighted_metrics(y, y_pred, w, 2)
+    assert m["accuracy"] == pytest.approx(0.9)
+    assert m["recall_macro"] == pytest.approx(0.5)            # revocacao nao muda
+
+
+SIZES = {"test_sub": 4, "calib": 8, "val_sub": 2}
 
 
 @pytest.fixture
@@ -90,19 +119,27 @@ def test_export_reproduz_o_grid(familia_treinada):
         a = hw.load_angles(out, nome)
         assert a["theta"].shape[1] == 3
         assert np.all(np.abs(a["theta"]) <= np.pi / 2 + 1e-9)
-    assert set(hw.load_angles(out, "calib")["subject"]) <= {2, 3}   # so animais de treino
+    calib = hw.load_angles(out, "calib")
+    for s in (2, 3):                     # so animais de treino, 2 por animal e classe
+        for c in (0, 1):
+            assert ((calib["subject"] == s) & (calib["y"] == c)).sum() == 2
     assert set(hw.load_angles(out, "val_sub")["subject"]) == {9}
     assert len(hw.load_angles(out, "test")["y"]) == 12              # teste inteiro
 
     info = json.loads((out / "export_info.json").read_text())
     assert info["sets"]["test_sub"]["n"] == 4 and "_env" in info
+    assert info["sets"]["calib"]["estratos"] == "animal x classe"
+    assert info["sets"]["calib"]["por_animal_classe"]["2_0"] == 2
 
     r = hw.check_rung0(fam, out)
     assert r["ok"], r
     r0 = hw.run_rung0(out, nomes)
     assert r0["test"]["max_abs_prob_diff_vs_export"] < 1e-5
+    assert 0.0 <= r0["test_sub"]["f1_macro_reponderado"] <= 1.0
     pred = pd.read_csv(out / "predictions_rung0_test.csv")
     assert {"z_0", "z_1", "z_2", "prob_0", "prob_1"} <= set(pred.columns)
+    assert "peso" in pd.read_csv(out / "predictions_rung0_test_sub.csv").columns
+    assert (out / "metrics_rung0_test_sub_reweighted.csv").exists()
     assert _retrato(results) == antes          # a pasta do treino so e lida
 
 

@@ -103,12 +103,41 @@ def head_from_model(model) -> Head:
 # ==========================================================================
 # Exportacao
 # ==========================================================================
-def stratified_indices(labels: np.ndarray, total: int, seed: int) -> np.ndarray:
+# Conjuntos sorteados tambem por animal: o calib alimenta o fine-tuning, que
+# nao deve se adaptar ao animal de treino com mais quadros.
+STRATIFY_BY_SUBJECT = ("calib",)
+
+
+def _split_quota(available: dict, quota: int, rng) -> dict:
+    """Divide `quota` o mais igual possivel entre os grupos, sem passar do que
+    cada um tem; a sobra de um grupo pequeno vai para os outros. Quando a
+    divisao nao e exata, quem leva a unidade a mais e sorteado."""
+    alloc = {g: 0 for g in available}
+    resto = quota
+    while resto > 0:
+        ativos = [g for g in sorted(available) if available[g] > alloc[g]]
+        if not ativos:
+            break
+        ativos = [ativos[i] for i in rng.permutation(len(ativos))]
+        parte = max(resto // len(ativos), 1)
+        for g in ativos:
+            add = min(parte, available[g] - alloc[g], resto)
+            alloc[g] += add
+            resto -= add
+            if resto == 0:
+                break
+    return alloc
+
+
+def stratified_indices(labels: np.ndarray, total: int, seed: int,
+                       groups: np.ndarray | None = None) -> np.ndarray:
     """`total` indices divididos igualmente entre as classes, sem reposicao.
 
-    Classe com menos quadros que a cota entra inteira. Os nomes de arquivo nao
-    trazem ordem temporal, entao o sorteio uniforme dentro da classe e o que
-    espalha os quadros pela sessao.
+    Classe com menos quadros que a cota entra inteira. Com `groups` (o animal
+    de cada quadro), a cota de cada classe e dividida igualmente entre os
+    animais, e a sobra de um animal com poucos quadros vai para os outros.
+    Os nomes de arquivo nao trazem ordem temporal, entao o sorteio dentro de
+    cada estrato e uniforme.
     """
     rng = np.random.default_rng(seed)
     classes = np.unique(labels)
@@ -116,7 +145,14 @@ def stratified_indices(labels: np.ndarray, total: int, seed: int) -> np.ndarray:
     escolhidos = []
     for c in classes:
         idx = np.flatnonzero(labels == c)
-        escolhidos.append(rng.choice(idx, size=min(cota, len(idx)), replace=False))
+        if groups is None:
+            escolhidos.append(rng.choice(idx, size=min(cota, len(idx)), replace=False))
+            continue
+        por_grupo = {int(g): idx[groups[idx] == g] for g in np.unique(groups[idx])}
+        alloc = _split_quota({g: len(v) for g, v in por_grupo.items()}, cota, rng)
+        for g in sorted(por_grupo):
+            if alloc[g]:
+                escolhidos.append(rng.choice(por_grupo[g], size=alloc[g], replace=False))
     return np.sort(np.concatenate(escolhidos))
 
 
@@ -164,15 +200,23 @@ def export_fold(family_dir, out_dir, fold_csv, images_dir, device, sizes: dict, 
             idx = np.arange(len(ds))
         else:
             # Uma semente por conjunto: mudar um tamanho nao muda os outros sorteios.
-            idx = stratified_indices(ds.labels, int(sizes[nome]), seed + SETS.index(nome))
+            grupos = ds.subjects if nome in STRATIFY_BY_SUBJECT else None
+            idx = stratified_indices(ds.labels, int(sizes[nome]), seed + SETS.index(nome),
+                                     groups=grupos)
         loader = DataLoader(Subset(ds, idx.tolist()), batch_size=batch_size,
                             shuffle=False, num_workers=num_workers)
         theta, probs, y, s, f = angles_and_probs(model, loader, device)
         np.savez(out / f"angles_{nome}.npz", theta=theta, probs_export=probs,
                  y=y, subject=s, filename=f)
         sorteio[nome] = {"split": SET_SPLIT[nome], "n": int(len(idx)),
-                         "por_classe": {int(c): int((y == c).sum()) for c in np.unique(y)}}
-        print(f"    {nome:<9} {len(idx):>5} quadros  {sorteio[nome]['por_classe']}")
+                         "estratos": ("animal x classe" if nome in STRATIFY_BY_SUBJECT
+                                      else "classe"),
+                         "por_classe": {int(c): int((y == c).sum()) for c in np.unique(y)},
+                         "por_animal_classe": {
+                             f"{int(a)}_{int(c)}": int(((s == a) & (y == c)).sum())
+                             for a in np.unique(s) for c in np.unique(y)}}
+        print(f"    {nome:<9} {len(idx):>5} quadros  {sorteio[nome]['por_classe']}"
+              f"  animais {sorted(int(a) for a in np.unique(s))}")
 
     info = {"family_dir": str(family_dir), "net_dir": str(net_dir),
             "fold_csv": str(fold_csv), "images_dir": str(images_dir),
@@ -333,15 +377,19 @@ def run_rung0(out_dir, class_names: list[str]) -> dict:
     """
     out = Path(out_dir)
     head = Head.load(out / "head.npz")
+    teste = load_angles(out, "test")
     res = {}
     for conjunto in ("test", "test_sub"):
-        a = load_angles(out, conjunto)
+        a = teste if conjunto == "test" else load_angles(out, conjunto)
         z = expvals_pennylane(head, a["theta"])
         p = head.probabilities(z)
-        m = save_predictions(out, f"rung0_{conjunto}", a, z, p, class_names)
+        ref = (teste["y"], teste["subject"]) if conjunto == "test_sub" else None
+        m = save_predictions(out, f"rung0_{conjunto}", a, z, p, class_names, reference=ref)
         res[conjunto] = {"f1_macro": m.get("f1_macro"),
                          "max_abs_prob_diff_vs_export":
                              float(np.abs(p - a["probs_export"]).max())}
+        if ref is not None:
+            res[conjunto]["f1_macro_reponderado"] = m["reponderado"]["f1_macro"]
     return res
 
 
@@ -362,10 +410,60 @@ def check_rung0b(out_dir, conjunto: str = "test_sub", tol: float = 1e-6) -> dict
     return res
 
 
+def reweighting(y: np.ndarray, subject: np.ndarray, y_ref: np.ndarray,
+                subject_ref: np.ndarray) -> np.ndarray:
+    """Peso de cada quadro do subconjunto: P_ref(classe | animal) / P_sub(classe | animal).
+
+    O test_sub e sorteado balanceado (metade de cada classe); o animal de
+    teste nao e. Com esses pesos, as metricas do subconjunto estimam as do
+    teste inteiro, sem rodar circuito nenhum a mais.
+    """
+    w = np.zeros(len(y), dtype=float)
+    for a in np.unique(subject):
+        no_sub, no_ref = subject == a, subject_ref == a
+        if not no_ref.any():
+            raise ValueError(f"animal {a} ausente na referencia")
+        for c in np.unique(y[no_sub]):
+            sel = no_sub & (y == c)
+            p_ref = float((y_ref[no_ref] == c).mean())
+            p_sub = float(sel.sum() / no_sub.sum())
+            w[sel] = p_ref / p_sub
+    return w
+
+
+def reweighted_metrics(y: np.ndarray, y_pred: np.ndarray, w: np.ndarray,
+                       n_classes: int) -> dict:
+    """Acuracia, precisao, revocacao e F1 macro com peso por quadro.
+
+    A revocacao de cada classe (e a acuracia balanceada) nao muda com a
+    reponderacao; a precisao e o F1 mudam, porque dependem da prevalencia.
+    """
+    from sklearn.metrics import accuracy_score, precision_recall_fscore_support
+    rotulos = list(range(n_classes))
+    p, r, f, _ = precision_recall_fscore_support(y, y_pred, labels=rotulos, sample_weight=w,
+                                                 average="macro", zero_division=0)
+    return {"accuracy": float(accuracy_score(y, y_pred, sample_weight=w)),
+            "precision_macro": float(p), "recall_macro": float(r), "f1_macro": float(f)}
+
+
 def save_predictions(out_dir: Path, prefix: str, a: dict, z: np.ndarray,
-                     probs: np.ndarray, class_names: list[str]) -> dict:
-    """Predicoes e metricas no formato do classico, com os <Z_i> em colunas z_i."""
-    df = predictions_dataframe(a["filename"], a["subject"], a["y"], probs.argmax(1), probs)
+                     probs: np.ndarray, class_names: list[str],
+                     reference: tuple[np.ndarray, np.ndarray] | None = None) -> dict:
+    """Predicoes e metricas no formato do classico, com os <Z_i> em colunas z_i.
+
+    Com `reference` = (rotulos, animais) do teste inteiro, grava tambem
+    metrics_<prefix>_reweighted.csv: as metricas reponderadas para a
+    proporcao real das classes, e a coluna `peso` nas predicoes.
+    """
+    y_pred = probs.argmax(1)
+    df = predictions_dataframe(a["filename"], a["subject"], a["y"], y_pred, probs)
     for i in range(z.shape[1]):
         df[f"z_{i}"] = z[:, i]
-    return save_all(df, class_names, out_dir, prefix=prefix)
+    if reference is None:
+        return save_all(df, class_names, out_dir, prefix=prefix)
+    w = reweighting(a["y"], a["subject"], *reference)
+    df["peso"] = w
+    m = save_all(df, class_names, out_dir, prefix=prefix)
+    rep = reweighted_metrics(a["y"], y_pred, w, len(class_names))
+    pd.DataFrame([rep]).to_csv(Path(out_dir) / f"metrics_{prefix}_reweighted.csv", index=False)
+    return {**m, "reponderado": rep}

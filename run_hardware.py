@@ -129,7 +129,9 @@ def main() -> int:
         if "rung0" in etapas:
             r = hw.run_rung0(out, class_names)
             for conj, v in r.items():
-                print(f"  degrau 0 {conj:<8}: f1_macro = {v['f1_macro']:.4f}  "
+                rep = (f", reponderado = {v['f1_macro_reponderado']:.4f}"
+                       if "f1_macro_reponderado" in v else "")
+                print(f"  degrau 0 {conj:<8}: f1_macro = {v['f1_macro']:.4f}{rep}  "
                       f"(max |dp| vs export = {v['max_abs_prob_diff_vs_export']:.2e})")
         if "rung0b" in etapas:
             r = hw.check_rung0b(out, "test_sub", float(cfg["rung0b_z_tol"]))
