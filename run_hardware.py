@@ -1,11 +1,11 @@
 """
-ORQUESTRADOR DO EXPERIMENTO EM HARDWARE (por enquanto: exportacao, degraus 0 e 0b)
+ORQUESTRADOR DO EXPERIMENTO EM HARDWARE (por enquanto: exportacao, degraus 0 a 2)
 =================================================================================
 
 Le os resultados de uma execucao do run_quantum.py ja concluida e nao treina
 nada. Desenho em docs/desenho_hardware.md.
 
-Etapas (em ordem; `all` roda as tres):
+Etapas (em ordem; `all` roda todas, e o degrau 2 so se houver backend):
 
   export   angulos theta do H1 vencedor de cada dobra + conferencia contra o
            predictions_test.csv do grid (degrau 0). Unica etapa que carrega a
@@ -13,6 +13,10 @@ Etapas (em ordem; `all` roda as tres):
   rung0    <Z> exatos em default.qubit a partir dos angulos; predicoes e
            metricas no teste inteiro e no test_sub.
   rung0b   o mesmo circuito em Qiskit (vetor de estado) contra o PennyLane.
+  rung1    shots finitos sem ruido (256, 1024, 4096; 5 repeticoes): piso de ruido.
+  rung2    Aer com o modelo de ruido do backend (--backend; fake_<nome> roda sem
+           conta). O ruido e o target sao congelados em <out_dir>/<task>/_backend/
+           na primeira vez, e o circuito transpilado em cada dobra (QPY).
 
 Uso:
 
@@ -36,6 +40,7 @@ import classical_bridge  # noqa: E402,F401
 
 import argparse  # noqa: E402
 import json  # noqa: E402
+import os  # noqa: E402
 
 from common import resolve_device, silence_known_warnings  # noqa: E402
 from manifest import class_names_for  # noqa: E402
@@ -66,8 +71,8 @@ def fold_dirs(task_dir: Path, family: str, only: list[int] | None):
 
 def main() -> int:
     silence_known_warnings()
-    ap = argparse.ArgumentParser(description="H1 em hardware: exportacao e degraus 0 e 0b.")
-    ap.add_argument("step", choices=["export", "rung0", "rung0b", "all"])
+    ap = argparse.ArgumentParser(description="H1 em hardware: exportacao e degraus 0 a 2.")
+    ap.add_argument("step", choices=["export", "rung0", "rung0b", "rung1", "rung2", "all"])
     ap.add_argument("--results_dir", required=True,
                     help="pasta da execucao do run_quantum.py (a que contem <task>/); so lida")
     ap.add_argument("--out_dir", default=None,
@@ -80,6 +85,11 @@ def main() -> int:
     ap.add_argument("--only-folds", type=int, nargs="*", default=None)
     ap.add_argument("--num_workers", type=int, default=0)
     ap.add_argument("--force", action="store_true", help="refaz o export mesmo se ja existir")
+    ap.add_argument("--backend", default=None,
+                    help="degrau 2: ex. ibm_torino (conta salva) ou fake_torino (padrao: o da configuracao)")
+    ap.add_argument("--threads", type=int,
+                    default=int(os.environ.get("OMP_NUM_THREADS") or 4),
+                    help="threads do Aer no degrau 2 (padrao: OMP_NUM_THREADS ou 4)")
     args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text())
@@ -100,7 +110,17 @@ def main() -> int:
         print(f"[ERRO] nenhuma dobra de {family} com vencedor em {task_dir}", file=sys.stderr)
         return 1
 
-    etapas = ["export", "rung0", "rung0b"] if args.step == "all" else [args.step]
+    etapas = (["export", "rung0", "rung0b", "rung1", "rung2"] if args.step == "all"
+              else [args.step])
+    r1, r2 = cfg.get("rung1", {}), cfg.get("rung2", {})
+    backend = args.backend or r2.get("backend")
+    if "rung2" in etapas and not backend:
+        if args.step == "rung2":
+            print("[ERRO] o degrau 2 precisa de --backend (ou rung2.backend na configuracao)",
+                  file=sys.stderr)
+            return 1
+        print("[aviso] sem backend: degrau 2 pulado (use --backend)")
+        etapas.remove("rung2")
     if "export" in etapas and not args.images_dir:
         print("[ERRO] --images_dir e obrigatorio no export", file=sys.stderr)
         return 1
@@ -143,6 +163,39 @@ def main() -> int:
                   f"{r['classes_discordantes']} classes diferentes em {r['n']}")
             if not r["ok"]:
                 falhas.append(f"fold_{i:02d} degrau 0b")
+        if "rung1" in etapas:
+            r = hw.run_rung1(out, class_names, shots_list=r1.get("shots", [256, 1024, 4096]),
+                             reps=int(r1.get("reps", 5)), seed=int(r1.get("seed", 3030)),
+                             sets=r1.get("sets", ["test", "test_sub"]),
+                             floor_shots=int(r1.get("floor_shots", 1024)))
+            for conj, por_shots in r["por_conjunto"].items():
+                f0 = r["rung0"][conj]["f1_macro"]
+                partes = ", ".join(f"{s}: {d['f1_mean']:.4f} +- {d['f1_std']:.4f}"
+                                   for s, d in por_shots.items())
+                print(f"  degrau 1 {conj:<8}: f1_macro exato {f0:.4f} | {partes}")
+            if r["piso_ruido"]:
+                print(f"  piso de ruido (test_sub, {r['piso_ruido']['shots']} shots): "
+                      f"desvio {r['piso_ruido']['f1_std']:.4f}, "
+                      f"amplitude {r['piso_ruido']['f1_amplitude']:.4f}")
+        if "rung2" in etapas:
+            r = hw.run_rung2(out, class_names, out_root / task / "_backend" / backend, backend,
+                             shots=int(r2.get("shots", 1024)), reps=int(r2.get("reps", 1)),
+                             seed=int(r2.get("seed", 4040)),
+                             optimization_level=int(r2.get("optimization_level", 3)),
+                             seed_transpiler=int(r2.get("seed_transpiler", 2026)),
+                             sets=r2.get("sets", ["test", "test_sub"]),
+                             batch=int(r2.get("batch", 256)), threads=args.threads)
+            b, t = r["backend"], r["transpilacao"]
+            print(f"  degrau 2 backend {b['backend']} (calibracao {b['calibracao']}), "
+                  f"layout {t['layout_fisico']}, profundidade {t['profundidade']}, "
+                  f"{t['portas_2q']} portas de 2 qubits")
+            for conj, v in r["por_conjunto"].items():
+                for e in v["execucoes"]:
+                    rep_ = (f", reponderado = {e['f1_macro_reponderado']:.4f}"
+                            if "f1_macro_reponderado" in e else "")
+                    print(f"  degrau 2 {conj:<8}: f1_macro = {e['f1_macro']:.4f}{rep_} "
+                          f"(exato {v['rung0']['f1_macro']:.4f}), "
+                          f"{e['trocas_vs_rung0']} trocas, encolhimento {e['encolhimento']:.3f}")
 
     if falhas:
         print("\n[FALHAS] " + ", ".join(falhas), file=sys.stderr)

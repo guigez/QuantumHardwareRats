@@ -1,5 +1,5 @@
 """
-H1 FORA DO SIMULADOR IDEAL: EXPORTACAO DOS ANGULOS E DEGRAUS 0 E 0b
+H1 FORA DO SIMULADOR IDEAL: EXPORTACAO DOS ANGULOS E DEGRAUS 0 A 2
 ===================================================================
 
 Desenho completo em docs/desenho_hardware.md. Aqui ficam as pecas que nao
@@ -15,6 +15,10 @@ precisam de QPU:
   degrau 0b  Reescreve o circuito em Qiskit e confere que os <Z_i> batem com
              os do PennyLane. Toda diferenca nos degraus seguintes passa a ser
              fisica, nao de traducao.
+  degrau 1   Shots finitos: as mesmas probabilidades exatas, amostradas com
+             256, 1024 e 4096 medidas, 5 vezes. Da o piso de ruido.
+  degrau 2   O circuito transpilado uma vez para o backend (congelado em QPY)
+             roda no Aer com o modelo de ruido dele (congelado em disco).
 
 A pasta do treino (`family_dir`, ex.: main_results/binary/fold_00/h1_vqc) so
 e lida. Tudo e gravado em `out_dir`, que o run_hardware.py monta espelhando a
@@ -27,6 +31,8 @@ estrutura do treino (ex.: main_results_hardware/binary/fold_00/h1_vqc):
   rung0_check.json      comparacao com o predictions_test.csv do grid
   rung0b_check.json     comparacao PennyLane x Qiskit
   predictions_rung0_*   predicoes do degrau 0 no formato do classico
+  rung1_*               degrau 1 (ver run_rung1)
+  transpiled_<backend>.qpy, rung2_<backend>_*   degrau 2 (ver run_rung2)
 """
 
 from __future__ import annotations
@@ -360,14 +366,15 @@ def qiskit_circuit(head: Head):
 def parameter_values(qc, x, w, head: Head, theta: np.ndarray) -> np.ndarray:
     """Matriz (N, P) na ordem de qc.parameters, que o Qiskit ordena por nome.
 
-    `qc` pode ser o circuito transpilado: os parametros sao os mesmos objetos.
+    `qc` pode ser o circuito transpilado ou um lido de QPY: a correspondencia
+    e pelo nome do parametro (x[i], w[j]), nao pelo objeto.
     """
-    coluna = {p: ("x", i) for i, p in enumerate(x)}
-    coluna.update({p: ("w", i) for i, p in enumerate(w)})
+    coluna = {p.name: ("x", i) for i, p in enumerate(x)}
+    coluna.update({p.name: ("w", i) for i, p in enumerate(w)})
     pesos = head.weights.reshape(-1)
     cols = []
     for p in qc.parameters:
-        fonte, i = coluna[p]
+        fonte, i = coluna[p.name]
         cols.append(theta[:, i] if fonte == "x" else np.full(len(theta), pesos[i]))
     return np.stack(cols, axis=1)
 
@@ -493,3 +500,321 @@ def save_predictions(out_dir: Path, prefix: str, a: dict, z: np.ndarray,
     rep = reweighted_metrics(a["y"], y_pred, w, len(class_names))
     pd.DataFrame([rep]).to_csv(Path(out_dir) / f"metrics_{prefix}_reweighted.csv", index=False)
     return {**m, "reponderado": rep}
+
+
+# ==========================================================================
+# Degrau 1: shots finitos (amostragem de um hardware perfeito)
+# ==========================================================================
+def _seed(*partes) -> int:
+    """Semente derivada, reprodutivel, de (semente base, conjunto, shots, repeticao, ...)."""
+    return int(np.random.SeedSequence([int(p) for p in partes]).generate_state(1)[0])
+
+
+def probs_pennylane(head: Head, theta: np.ndarray) -> np.ndarray:
+    """Probabilidades exatas das 2^n bases em default.qubit: (N, 2^n).
+
+    Mesmo circuito do QuantumCore, mas medindo a distribuicao inteira em vez
+    dos <Z_i>. O fio 0 e o bit mais significativo do indice da base.
+    """
+    import pennylane as qml
+
+    n = head.n_qubits
+    fios = list(range(n))
+    dev = qml.device("default.qubit", wires=n)
+
+    @qml.qnode(dev)
+    def circuito(x):
+        qml.AngleEmbedding(x, wires=fios, rotation="Y")
+        if head.kind == "strongly":
+            qml.StronglyEntanglingLayers(head.weights, wires=fios)
+        elif head.kind == "basic":
+            qml.BasicEntanglerLayers(head.weights, wires=fios, rotation=qml.RY)
+        else:
+            raise ValueError(f"ansatz '{head.kind}' sem suporte")
+        return qml.probs(wires=fios)
+
+    theta = np.asarray(theta, dtype=float)
+    p = np.asarray(circuito(theta), dtype=float).reshape(len(theta), 2 ** n)
+    p = np.clip(p, 0.0, None)
+    return p / p.sum(1, keepdims=True)
+
+
+def z_signs(n: int) -> np.ndarray:
+    """(2^n, n): autovalor de Z_i em cada base (+1 se o bit i e 0), fio 0 = bit mais alto."""
+    b = np.arange(2 ** n)[:, None]
+    bits = (b >> (n - 1 - np.arange(n))[None, :]) & 1
+    return 1.0 - 2.0 * bits
+
+
+def sample_expvals(p: np.ndarray, shots: int, rng) -> np.ndarray:
+    """<Z_i> estimados com `shots` medidas na base computacional, como numa QPU sem ruido.
+
+    Os n qubits saem da mesma medida (as estimativas sao correlacionadas,
+    como no hardware), e nao de amostragens independentes por qubit.
+    """
+    n = int(np.log2(p.shape[1]))
+    contagens = rng.multinomial(shots, p)
+    return contagens @ z_signs(n) / shots
+
+
+def _linha_metricas(a: dict, pred: np.ndarray, pred0: np.ndarray, z: np.ndarray,
+                    z0: np.ndarray, k: int, w_rep: np.ndarray | None) -> dict:
+    m = reweighted_metrics(a["y"], pred, np.ones(len(pred)), k)
+    linha = {**m, "trocas_vs_rung0": int((pred != pred0).sum()),
+             "mean_abs_dz": float(np.abs(z - z0).mean())}
+    if w_rep is not None:
+        linha["f1_macro_reponderado"] = reweighted_metrics(a["y"], pred, w_rep, k)["f1_macro"]
+    return linha
+
+
+def run_rung1(out_dir, class_names: list[str], shots_list=(256, 1024, 4096), reps: int = 5,
+              seed: int = 3030, sets=("test", "test_sub"), floor_shots: int = 1024) -> dict:
+    """Degrau 1: os mesmos theta, com <Z_i> estimados por `shots` medidas.
+
+    As probabilidades exatas saem uma vez por conjunto; cada repeticao so
+    sorteia as contagens (multinomial), que e o que o default.qubit com shots
+    faz. Grava:
+      rung1_z_<conjunto>.npz  <Z> de todas as execucoes: (shots, rep, N, n)
+      rung1_runs.csv          metricas de cada execucao
+      rung1_summary.json      media e desvio por conjunto e shots, e o piso de
+                              ruido (desvio do F1 no test_sub com floor_shots)
+    """
+    out = Path(out_dir)
+    head = Head.load(out / "head.npz")
+    k = len(class_names)
+    teste = load_angles(out, "test")
+    sinais = z_signs(head.n_qubits)
+    linhas, rung0 = [], {}
+    for si, conj in enumerate(sets):
+        a = teste if conj == "test" else load_angles(out, conj)
+        p = probs_pennylane(head, a["theta"])
+        z0 = p @ sinais
+        pred0 = head.probabilities(z0).argmax(1)
+        w_rep = (reweighting(a["y"], a["subject"], teste["y"], teste["subject"])
+                 if conj == "test_sub" else None)
+        rung0[conj] = _linha_metricas(a, pred0, pred0, z0, z0, k, w_rep)
+        Z = np.zeros((len(shots_list), reps, len(p), head.n_qubits), dtype=np.float32)
+        for ki, shots in enumerate(shots_list):
+            for r in range(reps):
+                rng = np.random.default_rng(_seed(seed, si, shots, r))
+                z = sample_expvals(p, int(shots), rng)
+                Z[ki, r] = z
+                pred = head.probabilities(z).argmax(1)
+                linhas.append({"conjunto": conj, "shots": int(shots), "rep": r,
+                               **_linha_metricas(a, pred, pred0, z, z0, k, w_rep)})
+        np.savez_compressed(out / f"rung1_z_{conj}.npz", z=Z, shots=np.asarray(shots_list),
+                            reps=reps, seed=seed, filename=a["filename"])
+    df = pd.DataFrame(linhas)
+    df.to_csv(out / "rung1_runs.csv", index=False)
+
+    resumo = {"shots": [int(s) for s in shots_list], "reps": reps, "seed": seed,
+              "rung0": rung0, "por_conjunto": {}}
+    for (conj, shots), g in df.groupby(["conjunto", "shots"]):
+        d = {"f1_mean": float(g.f1_macro.mean()), "f1_std": float(g.f1_macro.std(ddof=1)),
+             "f1_min": float(g.f1_macro.min()), "f1_max": float(g.f1_macro.max()),
+             "trocas_vs_rung0_mean": float(g.trocas_vs_rung0.mean()),
+             "mean_abs_dz": float(g.mean_abs_dz.mean())}
+        if "f1_macro_reponderado" in g and g.f1_macro_reponderado.notna().all():
+            d["f1_reponderado_mean"] = float(g.f1_macro_reponderado.mean())
+        resumo["por_conjunto"].setdefault(conj, {})[str(int(shots))] = d
+    piso = resumo["por_conjunto"].get("test_sub", {}).get(str(floor_shots))
+    resumo["piso_ruido"] = None if piso is None else {
+        "conjunto": "test_sub", "shots": floor_shots, "f1_std": piso["f1_std"],
+        "f1_amplitude": piso["f1_max"] - piso["f1_min"]}
+    (out / "rung1_summary.json").write_text(json.dumps(resumo, indent=2))
+    return resumo
+
+
+# ==========================================================================
+# Degrau 2: Aer com o modelo de ruido do backend
+# ==========================================================================
+def get_backend(name: str):
+    """Backend pelo nome. `fake_<nome>` vem do fake_provider (sem conta, sem rede);
+    os outros, da conta salva do Runtime (so le propriedades, nao gasta QPU)."""
+    if name.startswith("fake_"):
+        from qiskit_ibm_runtime import fake_provider
+        base = "Fake" + "".join(p.capitalize() for p in name[len("fake_"):].split("_"))
+        for cls in (base + "V2", base):
+            if hasattr(fake_provider, cls):
+                return getattr(fake_provider, cls)()
+        raise ValueError(f"backend falso '{name}' nao existe no qiskit_ibm_runtime.fake_provider")
+    from qiskit_ibm_runtime import QiskitRuntimeService
+    return QiskitRuntimeService().backend(name)
+
+
+def backend_snapshot(backend_dir, name: str):
+    """Modelo de ruido e target do backend, congelados em disco na primeira vez.
+
+    A calibracao da IBM muda todo dia. Com o retrato em disco, todas as
+    dobras (e qualquer repeticao do degrau 2) usam o mesmo ruido, e o degrau
+    roda depois sem conta nem rede. Para pegar uma calibracao nova, apague a
+    pasta. Os .pkl so devem ser lidos por este codigo, que os gravou.
+    """
+    import pickle
+    from datetime import datetime
+
+    d = Path(backend_dir)
+    if (d / "noise_model.pkl").exists():
+        with open(d / "noise_model.pkl", "rb") as f:
+            nm = pickle.load(f)
+        with open(d / "target.pkl", "rb") as f:
+            target = pickle.load(f)
+        return nm, target, json.loads((d / "backend_info.json").read_text())
+
+    import qiskit
+    import qiskit_aer
+    from qiskit_aer.noise import NoiseModel
+
+    be = get_backend(name)
+    nm = NoiseModel.from_backend(be)
+    info = {"backend": be.name, "pedido": name, "num_qubits": int(be.num_qubits),
+            "capturado_em": datetime.now().isoformat(timespec="seconds"),
+            "calibracao": None,
+            "versoes": {"qiskit": qiskit.__version__, "qiskit_aer": qiskit_aer.__version__}}
+    try:
+        import qiskit_ibm_runtime
+        info["versoes"]["qiskit_ibm_runtime"] = qiskit_ibm_runtime.__version__
+    except ImportError:
+        pass
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        props = be.properties()
+        if props is not None:
+            info["calibracao"] = str(props.last_update_date)
+            (d / "backend_properties.json").write_text(
+                json.dumps(props.to_dict(), indent=1, default=str))
+    except Exception as e:  # noqa: BLE001  (backend sem properties)
+        info["calibracao_erro"] = repr(e)
+    with open(d / "noise_model.pkl", "wb") as f:
+        pickle.dump(nm, f)
+    with open(d / "target.pkl", "wb") as f:
+        pickle.dump(be.target, f)
+    (d / "backend_info.json").write_text(json.dumps(info, indent=2))
+    return nm, be.target, info
+
+
+def transpiled_circuit(out_dir, head: Head, target, tag: str,
+                       optimization_level: int = 3, seed_transpiler: int = 2026):
+    """Circuito transpilado UMA vez para o backend e congelado em QPY.
+
+    Os degraus 2, 3 e 4 usam este mesmo arquivo: mesmo layout fisico, mesmas
+    portas. Nunca e sobrescrito; para refazer, apague-o a mao (e refaca os
+    degraus que o usaram).
+    """
+    from qiskit import qpy, transpile
+
+    out = Path(out_dir)
+    caminho = out / f"transpiled_{tag}.qpy"
+    info_path = out / f"transpile_{tag}.json"
+    arq = {"kind": head.kind, "n_qubits": head.n_qubits, "n_layers": head.n_layers}
+    if caminho.exists():
+        with open(caminho, "rb") as f:
+            t = qpy.load(f)[0]
+        info = json.loads(info_path.read_text())
+        if info.get("arquitetura") != arq:
+            raise ValueError(f"{caminho} foi transpilado para outra arquitetura: {info.get('arquitetura')}")
+        return t, info
+    qc, _, _, _ = qiskit_circuit(head)
+    t = transpile(qc, target=target, optimization_level=optimization_level,
+                  seed_transpiler=seed_transpiler)
+    dois = lambda ins: ins.operation.num_qubits == 2  # noqa: E731
+    info = {"tag": tag, "arquitetura": arq, "optimization_level": optimization_level,
+            "seed_transpiler": seed_transpiler,
+            "layout_fisico": [int(q) for q in t.layout.final_index_layout()],
+            "profundidade": int(t.depth()), "profundidade_2q": int(t.depth(dois)),
+            "portas_2q": int(sum(1 for ins in t.data if dois(ins))),
+            "portas": {k: int(v) for k, v in t.count_ops().items()}}
+    with open(caminho, "wb") as f:
+        qpy.dump(t, f)
+    info_path.write_text(json.dumps(info, indent=2))
+    return t, info
+
+
+def with_measurements(t):
+    """Copia do circuito transpilado medindo o qubit fisico de cada qubit logico i no bit i."""
+    from qiskit import ClassicalRegister
+
+    fisicos = t.layout.final_index_layout()
+    m = t.copy()
+    cr = ClassicalRegister(len(fisicos), "z")
+    m.add_register(cr)
+    for i, q in enumerate(fisicos):
+        m.measure(q, cr[i])
+    return m
+
+
+def expvals_sampler(head: Head, theta: np.ndarray, circuit_meas, noise_model, shots: int,
+                    seed: int, batch: int = 256, threads: int = 4) -> np.ndarray:
+    """<Z_i> estimados por contagens no Aer (com o modelo de ruido, se houver): (N, n).
+
+    E o mesmo que a QPU faz com resilience_level 0: mede na base Z e tira a
+    media dos +-1. Cada lote tem a sua semente (derivada de `seed`), entao o
+    resultado so depende de `seed` e de `batch`.
+    """
+    from qiskit_aer.primitives import SamplerV2
+
+    _, x, w, _ = qiskit_circuit(head)
+    vals = parameter_values(circuit_meas, x, w, head, theta)
+    opcoes = {"max_parallel_threads": int(threads)}
+    if noise_model is not None:
+        opcoes["noise_model"] = noise_model
+    z = np.zeros((len(theta), head.n_qubits))
+    for b, ini in enumerate(range(0, len(theta), batch)):
+        fim = min(ini + batch, len(theta))
+        sampler = SamplerV2(seed=_seed(seed, b), options={"backend_options": opcoes})
+        dados = sampler.run([(circuit_meas, vals[ini:fim], shots)]).result()[0].data.z
+        bits = dados.to_bool_array(order="little")          # (lote, shots, n): bit i = qubit i
+        z[ini:fim] = 1.0 - 2.0 * bits.mean(1)
+    return z
+
+
+def run_rung2(out_dir, class_names: list[str], backend_dir, backend_name: str,
+              shots: int = 1024, reps: int = 1, seed: int = 4040,
+              optimization_level: int = 3, seed_transpiler: int = 2026,
+              sets=("test", "test_sub"), batch: int = 256, threads: int = 4,
+              log=print) -> dict:
+    """Degrau 2: o circuito transpilado para o backend, no Aer com o ruido dele.
+
+    Grava, com <tag> = nome do backend:
+      transpiled_<tag>.qpy, transpile_<tag>.json  circuito congelado (degraus 2 a 4)
+      rung2_<tag>_z_<conjunto>.npz                <Z> de cada repeticao: (rep, N, n)
+      predictions_rung2_<tag>_<conjunto>.csv      repeticao 0, formato do classico
+      rung2_<tag>_summary.json                    metricas, encolhimento dos <Z>,
+                                                  backend e transpilacao
+    """
+    out = Path(out_dir)
+    head = Head.load(out / "head.npz")
+    k = len(class_names)
+    nm, target, binfo = backend_snapshot(backend_dir, backend_name)
+    tag = binfo["backend"]
+    t, tinfo = transpiled_circuit(out, head, target, tag, optimization_level, seed_transpiler)
+    m = with_measurements(t)
+    teste = load_angles(out, "test")
+    resumo = {"backend": binfo, "transpilacao": tinfo, "shots": shots, "reps": reps,
+              "seed": seed, "batch": batch, "por_conjunto": {}}
+    for si, conj in enumerate(sets):
+        a = teste if conj == "test" else load_angles(out, conj)
+        z0 = expvals_pennylane(head, a["theta"])
+        pred0 = head.probabilities(z0).argmax(1)
+        ref = (teste["y"], teste["subject"]) if conj == "test_sub" else None
+        w_rep = reweighting(a["y"], a["subject"], *ref) if ref else None
+        Z = np.zeros((reps, len(z0), head.n_qubits), dtype=np.float32)
+        execs = []
+        for r in range(reps):
+            log(f"    degrau 2 {conj}: repeticao {r + 1}/{reps}, {len(z0)} circuitos")
+            z = expvals_sampler(head, a["theta"], m, nm, shots, _seed(seed, si, r),
+                                batch=batch, threads=threads)
+            Z[r] = z
+            p = head.probabilities(z)
+            if r == 0:
+                save_predictions(out, f"rung2_{tag}_{conj}", a, z, p, class_names, reference=ref)
+            linha = _linha_metricas(a, p.argmax(1), pred0, z, z0, k, w_rep)
+            # Encolhimento: inclinacao de z contra o z exato (1 = sem perda de contraste).
+            linha["encolhimento"] = float((z * z0).sum() / (z0 * z0).sum())
+            execs.append(linha)
+        np.savez_compressed(out / f"rung2_{tag}_z_{conj}.npz", z=Z, shots=shots, seed=seed,
+                            filename=a["filename"])
+        resumo["por_conjunto"][conj] = {
+            "rung0": _linha_metricas(a, pred0, pred0, z0, z0, k, w_rep), "execucoes": execs}
+    (out / f"rung2_{tag}_summary.json").write_text(json.dumps(resumo, indent=2))
+    return resumo

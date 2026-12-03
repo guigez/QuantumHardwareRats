@@ -1,6 +1,6 @@
 # Desenho: o H1 em hardware quântico real
 
-Exportação e degraus 0 e 0b implementados (seção Código); degraus 1 a 4 a
+Exportação e degraus 0 a 2 implementados (seção Código); degraus 3 e 4 a
 fazer. O treino do grid continua como está (simulador ideal). Este experimento começa depois dele, sobre o H1 vencedor
 de cada dobra do cenário binário.
 
@@ -146,6 +146,14 @@ diferentes. Mede o ruído que existe mesmo num hardware perfeito. O espalhamento
 entre as 5 repetições com 1024 shots é o **piso de ruído** usado nos critérios
 abaixo.
 
+Implementação: as probabilidades exatas das 2ⁿ bases saem do `default.qubit`
+uma vez por conjunto (`qml.probs`). Cada repetição sorteia as contagens de uma
+multinomial com `shots` medidas, que é o que o `default.qubit` com shots faz.
+Os n qubits saem da mesma medida, então as estimativas dos ⟨Z_i⟩ são
+correlacionadas, como no hardware. Cada execução tem a sua semente, derivada
+de `rung1.seed`, do conjunto, dos shots e da repetição. O piso de ruído é o
+desvio padrão do F1 macro entre as 5 repetições no `test_sub` com 1024 shots.
+
 ### Degrau 2: simulador com ruído do backend
 
 Aer com `NoiseModel.from_backend(<backend escolhido>)`, 1024 shots, o circuito
@@ -156,6 +164,30 @@ tempo de QPU.
 
 Registre: backend, data da calibração usada pelo modelo de ruído, layout
 físico, profundidade e número de portas de 2 qubits depois da transpilação.
+
+Implementação:
+
+- **Ruído congelado.** Na primeira execução, o modelo de ruído
+  (`NoiseModel.from_backend`) e o `target` do backend são gravados em
+  `main_results_hardware/binary/_backend/<backend>/`, com a data da calibração
+  e as propriedades. Todas as dobras usam esse mesmo retrato, e o degrau 2
+  pode ser refeito depois sem conta nem rede. Para pegar uma calibração nova,
+  apague a pasta.
+- **Circuito congelado.** Em cada dobra, o circuito é transpilado uma vez
+  (`optimization_level` 3, `seed_transpiler` fixo) e gravado em
+  `transpiled_<backend>.qpy`, com layout, profundidade e portas de 2 qubits em
+  `transpile_<backend>.json`. O código nunca sobrescreve esse arquivo. Os
+  degraus 3 e 4 vão ler o mesmo QPY.
+- **Medida como na QPU.** O Aer recebe o circuito transpilado com uma medida
+  no qubit físico de cada qubit lógico, e o ⟨Z_i⟩ é a média dos ±1 nas
+  contagens. É o que a QPU faz com `resilience_level = 0`, sem mitigação.
+- **Encolhimento.** Além do F1, cada execução registra a inclinação de ⟨Z⟩
+  ruidoso contra ⟨Z⟩ exato (1 = sem perda de contraste). É o que o 4b corrige.
+- **Backends.** `--backend fake_<nome>` (ex.: `fake_torino`) usa os dados de
+  calibração que vêm com o `qiskit-ibm-runtime`, sem conta. `--backend
+  ibm_<nome>` lê o backend real pela conta salva com
+  `QiskitRuntimeService.save_account`. Só lê propriedades e não gasta tempo de
+  QPU. O backend do artigo deve ser o mesmo do degrau 3.
 
 ### Degrau 3: QPU real, sem ajuste
 
@@ -275,17 +307,17 @@ Os degraus 0 a 2 e o 4d rodam localmente e não custam tempo de QPU.
 
 | arquivo | papel | situação |
 |---|---|---|
-| `src/hybrid_hardware.py` | exportação dos ângulos, degraus 0 e 0b, circuito em Qiskit, ⟨Z⟩ por um Estimator V2 | pronto |
-| `run_hardware.py` | orquestrador: `export`, `rung0`, `rung0b`, `all` | pronto |
+| `src/hybrid_hardware.py` | exportação dos ângulos, degraus 0 a 2, circuito em Qiskit | pronto |
+| `run_hardware.py` | orquestrador: `export`, `rung0`, `rung0b`, `rung1`, `rung2`, `all` | pronto |
 | `scripts/run_hardware_server.sh` | o mesmo no servidor, com nohup, CPU e nice 19 | pronto |
 | `configs/hardware_binary.json` | tamanhos e semente dos subconjuntos, tolerâncias | pronto |
-| `tests/test_hardware.py` | tradução Qiskit × PennyLane, exportação contra o grid, sem QPU | pronto |
-| degraus 1 a 4 | shots, Aer com ruído, QPU, SPSA retomável | a fazer |
+| `tests/test_hardware.py` | tradução Qiskit × PennyLane, exportação contra o grid, degraus 1 e 2 com backend falso, sem QPU | pronto |
+| degraus 3 e 4 | QPU, SPSA retomável | a fazer |
 
 A tradução para Qiskit é escrita à mão (sem o plugin `pennylane-qiskit`) e
-conferida pelo degrau 0b. O ⟨Z⟩ sai sempre de um Estimator V2: o
-`StatevectorEstimator` no 0b, e depois o do Aer e o da IBM, trocando só o
-estimador e o circuito transpilado.
+conferida pelo degrau 0b. No 0b, o ⟨Z⟩ sai do `StatevectorEstimator`; no
+degrau 2, das contagens do `SamplerV2` do Aer; no degrau 3, do `EstimatorV2`
+da IBM. Os degraus 2 a 4 usam o mesmo circuito transpilado.
 
 ### Exportação e degraus 0 e 0b
 
@@ -332,12 +364,28 @@ Por dobra, em `main_results_hardware/binary/fold_XX/h1_vqc/`:
 | `rung0_check.json` | exportação × `predictions_test.csv` do grid: trocas de classe com a margem no grid, F1 dos dois lados |
 | `predictions_rung0_*.csv`, `metrics_rung0_*.csv` | degrau 0 no teste e no `test_sub` |
 | `rung0b_check.json` | PennyLane × Qiskit |
+| `rung1_z_<conjunto>.npz`, `rung1_runs.csv`, `rung1_summary.json` | degrau 1: ⟨Z⟩ de cada execução, métricas, piso de ruído |
+| `transpiled_<backend>.qpy`, `transpile_<backend>.json` | circuito congelado dos degraus 2 a 4 |
+| `rung2_<backend>_z_<conjunto>.npz`, `predictions_rung2_<backend>_*.csv`, `rung2_<backend>_summary.json` | degrau 2 |
+
+E, uma vez por cenário, `main_results_hardware/binary/_backend/<backend>/`:
+modelo de ruído, `target`, propriedades e data da calibração.
+
+Degraus 1 e 2, depois do 0 e do 0b, sem refazer a exportação:
+
+```bash
+nice -n 19 ~/hwenv/bin/python run_hardware.py rung1 --results_dir ../main_results
+nice -n 19 ~/hwenv/bin/python run_hardware.py rung2 --results_dir ../main_results     --backend fake_torino --threads 4
+```
+
+O `all` roda tudo, e o degrau 2 só se houver `--backend` (ou `BACKEND=...` no
+script do servidor).
 
 O comando sai com código 1 se o degrau 0 ou o 0b falhar. A exportação não é
 refeita se já existir (`--force` refaz).
 
-Saídas dos degraus seguintes, no mesmo lugar: um CSV de ⟨Z⟩ e de predições por
-braço, o log do SPSA, os `job_id` e as propriedades do backend. A tabela final
+Saídas dos degraus 3 e 4, no mesmo lugar: ⟨Z⟩ e predições por braço, o log
+do SPSA, os `job_id` e as propriedades do backend no momento do job. A tabela final
 de braços por animal vai em `main_results_hardware/binary/_tabelas/hardware_by_subject.csv`.
 
 ## Riscos

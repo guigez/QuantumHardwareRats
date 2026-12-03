@@ -1,4 +1,4 @@
-"""Exportacao dos angulos e degraus 0 e 0b, sem QPU.
+"""Exportacao dos angulos e degraus 0 a 2, sem QPU.
 
 Os testes do Qiskit sao pulados se ele nao estiver instalado
 (requirements-hardware.txt).
@@ -195,6 +195,95 @@ def test_cli_grava_so_em_main_results_hardware(familia_treinada):
     assert r.returncode == 0, r.stdout + r.stderr
     saida = results.parent / "main_results_hardware" / "binary" / "fold_00" / "h1_vqc"
     for f in ("head.npz", "angles_test.npz", "rung0_check.json", "rung0b_check.json",
-              "predictions_rung0_test_sub.csv", "export_info.json"):
+              "predictions_rung0_test_sub.csv", "export_info.json", "rung1_summary.json"):
         assert (saida / f).exists(), f
     assert _retrato(results) == antes
+
+
+# ==========================================================================
+# Degrau 1
+# ==========================================================================
+@pytest.mark.parametrize("kind", ["strongly", "basic"])
+def test_probs_reproduzem_os_expvals(kind):
+    head = _head(kind, 3, 2, seed=4)
+    theta = np.random.default_rng(2).uniform(-np.pi / 2, np.pi / 2, (10, 3))
+    p = hw.probs_pennylane(head, theta)
+    assert p.shape == (10, 8)
+    np.testing.assert_allclose(p.sum(1), 1.0, atol=1e-12)
+    np.testing.assert_allclose(p @ hw.z_signs(3), hw.expvals_pennylane(head, theta), atol=1e-9)
+
+
+def test_amostragem_sem_vies_e_com_o_erro_certo():
+    head = _head("strongly", 3, 2, seed=5)
+    theta = np.random.default_rng(3).uniform(-np.pi / 2, np.pi / 2, (4, 3))
+    p = hw.probs_pennylane(head, theta)
+    z0 = p @ hw.z_signs(3)
+    rng = np.random.default_rng(0)
+    amostras = np.stack([hw.sample_expvals(p, 256, rng) for _ in range(4000)])
+    np.testing.assert_allclose(amostras.mean(0), z0, atol=0.01)
+    np.testing.assert_allclose(amostras.std(0), np.sqrt((1 - z0 ** 2) / 256), rtol=0.1, atol=1e-3)
+
+
+def test_rung1_na_familia(familia_treinada):
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
+    r = hw.run_rung1(out, nomes, shots_list=[64, 10 ** 7], reps=3, seed=1, floor_shots=64)
+    z = np.load(out / "rung1_z_test.npz")["z"]
+    assert z.shape == (2, 3, 12, 3)
+    assert r["piso_ruido"]["shots"] == 64 and r["piso_ruido"]["f1_std"] >= 0
+    muito = r["por_conjunto"]["test"][str(10 ** 7)]
+    assert muito["mean_abs_dz"] < 1e-3
+    assert muito["f1_mean"] == pytest.approx(r["rung0"]["test"]["f1_macro"])
+    assert "f1_reponderado_mean" in r["por_conjunto"]["test_sub"]["64"]
+    runs = pd.read_csv(out / "rung1_runs.csv")
+    assert len(runs) == 2 * 2 * 3                       # conjuntos x shots x repeticoes
+    # Reprodutivel: a mesma semente da os mesmos <Z>.
+    hw.run_rung1(out, nomes, shots_list=[64, 10 ** 7], reps=3, seed=1, floor_shots=64)
+    np.testing.assert_array_equal(np.load(out / "rung1_z_test.npz")["z"], z)
+
+
+# ==========================================================================
+# Degrau 2 (backend falso: sem conta, sem rede)
+# ==========================================================================
+def test_sampler_sem_ruido_bate_com_o_exato(tmp_path):
+    """Layout fisico e ordem dos bits: sem ruido, as contagens dao o <Z> exato."""
+    pytest.importorskip("qiskit_aer")
+    head = _head("strongly", 3, 2, seed=8)
+    theta = np.random.default_rng(4).uniform(-np.pi / 2, np.pi / 2, (6, 3))
+    _, target, _ = hw.backend_snapshot(tmp_path / "be", "fake_manila")
+    t, info = hw.transpiled_circuit(tmp_path, head, target, "fake_manila")
+    assert len(info["layout_fisico"]) == 3 and info["portas_2q"] > 0
+    z = hw.expvals_sampler(head, theta, hw.with_measurements(t), None, 40000, seed=1, batch=4)
+    np.testing.assert_allclose(z, hw.expvals_pennylane(head, theta), atol=0.03)
+
+
+def test_rung2_na_familia(familia_treinada):
+    pytest.importorskip("qiskit_aer")
+    fold_csv, img_dir, nomes, fam, results, out = familia_treinada
+    hw.export_fold(fam, out, fold_csv, img_dir, torch.device("cpu"), SIZES, seed=11)
+    be_dir = out.parent / "_backend" / "fake_manila"
+    r = hw.run_rung2(out, nomes, be_dir, "fake_manila", shots=512, seed=3, batch=5, threads=1)
+    assert r["backend"]["backend"] == "fake_manila" and r["backend"]["calibracao"]
+    for f in ("transpiled_fake_manila.qpy", "transpile_fake_manila.json",
+              "predictions_rung2_fake_manila_test_sub.csv",
+              "metrics_rung2_fake_manila_test_sub_reweighted.csv",
+              "rung2_fake_manila_z_test.npz", "rung2_fake_manila_summary.json"):
+        assert (out / f).exists(), f
+    for f in ("noise_model.pkl", "target.pkl", "backend_info.json"):
+        assert (be_dir / f).exists(), f
+    e = r["por_conjunto"]["test"]["execucoes"][0]
+    assert 0.0 < e["encolhimento"] < 1.2
+    # Segunda execucao: reusa o QPY e o retrato do backend, e da os mesmos <Z>.
+    qpy_antes = (out / "transpiled_fake_manila.qpy").stat().st_mtime_ns
+    z1 = np.load(out / "rung2_fake_manila_z_test.npz")["z"]
+    hw.run_rung2(out, nomes, be_dir, "fake_manila", shots=512, seed=3, batch=5, threads=1)
+    assert (out / "transpiled_fake_manila.qpy").stat().st_mtime_ns == qpy_antes
+    np.testing.assert_array_equal(np.load(out / "rung2_fake_manila_z_test.npz")["z"], z1)
+
+
+def test_qpy_de_outra_arquitetura_e_recusado(tmp_path):
+    pytest.importorskip("qiskit_aer")
+    _, target, _ = hw.backend_snapshot(tmp_path / "be", "fake_manila")
+    hw.transpiled_circuit(tmp_path, _head("strongly", 3, 2), target, "fake_manila")
+    with pytest.raises(ValueError):
+        hw.transpiled_circuit(tmp_path, _head("basic", 3, 2), target, "fake_manila")
